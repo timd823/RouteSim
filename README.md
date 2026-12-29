@@ -1,1 +1,52 @@
 # RouteSim
+
+iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über **LocalDevVPN**, ganz ohne Mac.
+
+- **Fester Standort**: Punkt auf der Karte antippen oder suchen.
+- **Routen**: zu Fuß, mit dem Fahrrad, mit dem Auto (Apple-Karten-Routen), mit eigenen Zwischenpunkten oder als GPX-Import.
+- **Zug**: echte Bahnstrecken aus OpenStreetMap mit allen Zwischenhalten. Der Zug fährt die Gleise ab, bremst in Kurven, hält an jeder Station bis 0 km/h, wartet und beschleunigt wieder.
+- **Realistische Geschwindigkeit**: einstellbares Tempo, das sich auch während der Fahrt ändern lässt. Beschleunigen, Kurvenbremsung, leichte natürliche Tempo-Schwankung und ein Knopf „Bremsen & halten“.
+- **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App wird die letzte Sitzung fortgesetzt.
+- **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („iPhone bestätigt“).
+
+> Der simulierte Standort gilt immer für **alle Apps**. iOS bietet ohne Jailbreak keine Auswahl einzelner Apps.
+
+## IPA herunterladen
+
+Jeder Push auf `main` baut per GitHub Action eine **unsignierte IPA**:
+
+- Unter **Releases → „RouteSim (neuester Build)“** liegt `RouteSim.ipa`.
+- Alternativ unter **Actions → Build IPA → Artifacts**.
+
+Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloadly, die die IPA mit deiner Apple-ID signieren.
+
+## Einrichtung auf dem iPhone
+
+1. **Entwicklermodus** einschalten: Einstellungen › Datenschutz & Sicherheit › Entwicklermodus.
+2. **LocalDevVPN** installieren und einschalten.
+3. **Pairing-Datei** erstellen. Das geht einmalig an einem beliebigen Computer, Windows und Linux reichen, zum Beispiel mit `jitterbugpair` oder `idevice_pair`. Oder du übernimmst die Datei aus StikDebug oder SideStore. In RouteSim: Tab **Verbindung › Pairing-Datei importieren**.
+4. **Developer Disk Image** mounten: Tab **Verbindung › Herunterladen & mounten**. Das muss nach jedem Neustart des iPhones wieder passieren.
+5. Auf der **Karte** einen Modus wählen, Start und Ziel setzen und **Losfahren** antippen.
+
+## Projektaufbau
+
+| Pfad | Inhalt |
+| --- | --- |
+| `Packages/RouteSimCore` | Plattformunabhängiger Kern: Geometrie, Geschwindigkeitsprofil, Simulator, GPX, Zugrouten aus OpenStreetMap. Mit Tests. |
+| `RouteSim/Bridge` | Kleine C-Schicht über [idevice](https://github.com/jkcoxson/idevice) (Tunnel, Standortdienst, Heartbeat, Disk-Image). |
+| `RouteSim/App` | SwiftUI-App. |
+| `scripts/build-idevice.sh` | Baut idevice (fester Commit) als statische Bibliothek. |
+| `.github/workflows/build-ipa.yml` | Tests unter Linux und IPA-Build auf macOS. |
+
+Tests lokal ausführen (Linux oder Mac):
+
+```bash
+cd Packages/RouteSimCore && swift test      # oder: docker run --rm -v "$PWD":/pkg -w /pkg swift:6.1 swift test
+./scripts/test-bridge-linux.sh              # C-Brücke gegen idevice linken und testen
+```
+
+## Hinweise
+
+- Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL), abgefragt über die Overpass API.
+- idevice steht unter MIT-Lizenz. Bei Beiträgen zu idevice selbst gilt dessen [AI-Richtlinie](https://github.com/jkcoxson/idevice/blob/master/AI.md).
+- Nutze die App nur auf deinem eigenen Gerät und nicht, um andere Personen zu täuschen.
