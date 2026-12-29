@@ -1,0 +1,115 @@
+import RouteSimCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ConnectionView: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var engine: LocationEngine
+    @State private var importing = false
+    @State private var importError: String?
+    @State private var ddiStatus: String?
+    @State private var ddiBusy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Status") {
+                    LabeledContent("Verbindung", value: engine.connection.title)
+                    if let err = engine.lastError {
+                        Text(err).font(.footnote).foregroundStyle(.red)
+                    }
+                    if let r = engine.reported {
+                        LabeledContent("iPhone meldet", value: String(format: "%.5f, %.5f", r.coordinate.latitude, r.coordinate.longitude))
+                    }
+                    if engine.isRunning {
+                        LabeledContent("Simulation bestätigt", value: engine.isConfirmed ? "Ja" : "Noch nicht")
+                    }
+                }
+
+                Section {
+                    LabeledContent("Pairing-Datei", value: model.hasPairing ? "Importiert" : "Fehlt")
+                    Button(model.hasPairing ? "Pairing-Datei ersetzen" : "Pairing-Datei importieren") { importing = true }
+                    if model.hasPairing {
+                        Button("Pairing-Datei löschen", role: .destructive) {
+                            PairingStore.remove()
+                            model.hasPairing = false
+                        }
+                    }
+                    if let e = importError { Text(e).font(.footnote).foregroundStyle(.red) }
+                    TextField("Geräte-IP", text: $model.settings.deviceIP)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    Text("Gerät")
+                } footer: {
+                    Text("Mit LocalDevVPN ist die IP normalerweise 10.7.0.1. Die Pairing-Datei erstellst du einmal am Computer (z. B. mit jitterbugpair oder idevice_pair) oder übernimmst sie aus StikDebug/SideStore.")
+                }
+
+                Section {
+                    Button {
+                        ddiBusy = true
+                        Task {
+                            if let m = await engine.checkDDI() { ddiStatus = m ? "Gemountet ✓" : "Nicht gemountet" }
+                            else { ddiStatus = engine.lastError }
+                            ddiBusy = false
+                        }
+                    } label: { Label("Status prüfen", systemImage: "magnifyingglass") }
+                    Button {
+                        ddiBusy = true
+                        Task {
+                            let ok = await engine.mountDDI { ddiStatus = $0 }
+                            ddiStatus = ok ? "Gemountet ✓" : (engine.lastError ?? "Fehlgeschlagen")
+                            ddiBusy = false
+                        }
+                    } label: { Label("Herunterladen & mounten", systemImage: "externaldrive.badge.plus") }
+                    if ddiBusy { ProgressView() }
+                    if let s = ddiStatus { Text(s).font(.footnote) }
+                } header: {
+                    Text("Developer Disk Image")
+                } footer: {
+                    Text("Wird für die Standortsimulation gebraucht und bleibt bis zum nächsten Neustart des iPhones gemountet. Wenn das Mounten hier scheitert, kannst du es einmal mit StikDebug mounten.")
+                }
+
+                Section("Einrichtung") {
+                    step(1, "Entwicklermodus aktivieren: Einstellungen › Datenschutz & Sicherheit › Entwicklermodus.")
+                    step(2, "LocalDevVPN installieren und einschalten.")
+                    step(3, "Pairing-Datei oben importieren.")
+                    step(4, "Developer Disk Image mounten.")
+                    step(5, "Auf der Karte Standort oder Route wählen und starten.")
+                }
+
+                Section("Protokoll") {
+                    if engine.log.isEmpty { Text("Noch keine Einträge").foregroundStyle(.secondary) }
+                    ForEach(Array(engine.log.enumerated().reversed()), id: \.offset) { entry in
+                        Text(entry.element).font(.caption.monospaced())
+                    }
+                }
+            }
+            .navigationTitle("Verbindung")
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .xml, .data, .item]) { result in
+                switch result {
+                case .success(let url):
+                    do {
+                        try PairingStore.importFile(from: url)
+                        model.hasPairing = true
+                        importError = nil
+                        engine.append("Pairing-Datei importiert")
+                        engine.nudge()
+                    } catch {
+                        importError = error.localizedDescription
+                    }
+                case .failure(let e):
+                    importError = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func step(_ n: Int, _ text: String) -> some View {
+        HStack(alignment: .top) {
+            Text("\(n).").bold().frame(width: 22, alignment: .leading)
+            Text(text).font(.subheadline)
+        }
+    }
+}

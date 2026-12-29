@@ -1,0 +1,119 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift core tests
+        run: |
+          docker run --rm -v "$PWD/Packages/RouteSimCore":/pkg -w /pkg swift:6.1 \
+            swift test --build-path /tmp/build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .build-idevice/target
+          key: idevice-native-${{ hashFiles('scripts/build-idevice.sh') }}
+      - name: C bridge tests
+        run: ./scripts/test-bridge-linux.sh
+
+  ipa:
+    name: Unsigned IPA
+    runs-on: macos-15
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: actions/cache@v4
+        id: idevice-cache
+        with:
+          path: Vendor/idevice
+          key: idevice-ios-${{ hashFiles('scripts/build-idevice.sh') }}
+
+      - name: Build idevice for iOS
+        if: steps.idevice-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-idevice.sh aarch64-apple-ios
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project RouteSim.xcodeproj \
+            -scheme RouteSim \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build | tee xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD" || true
+          test -d build/Build/Products/Release-iphoneos/RouteSim.app
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/RouteSim.app Payload/
+          zip -qry RouteSim.ipa Payload
+          ls -lh RouteSim.ipa
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RouteSim-unsigned-ipa
+          path: RouteSim.ipa
+
+      - name: Publish "latest" release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=latest
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          NOTES="Unsignierte IPA, Build ${{ github.run_number }} ($(git rev-parse --short HEAD)). Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
+          if [ "$TAG" = latest ]; then
+            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+            gh release create latest RouteSim.ipa --prerelease --title "RouteSim (neuester Build)" --notes "$NOTES" --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" RouteSim.ipa --title "RouteSim $TAG" --notes "$NOTES" || gh release upload "$TAG" RouteSim.ipa --clobber
+          fi
