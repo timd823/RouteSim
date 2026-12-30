@@ -17,7 +17,7 @@ iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über 
 
 Jeder Push auf `main` baut per GitHub Action eine **unsignierte IPA**:
 
-- Unter **Releases → „RouteSim (neuester Build)“** liegt `RouteSim.ipa`.
+- Unter **Releases** liegt `RouteSim.ipa`. Die Versionsnummer steht im Titel.
 - Alternativ unter **Actions → Build IPA → Artifacts**.
 
 Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloadly, die die IPA mit deiner Apple-ID signieren.

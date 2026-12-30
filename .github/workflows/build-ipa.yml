@@ -114,10 +114,13 @@ jobs:
         run: |
           TAG=latest
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
-          NOTES="Unsignierte IPA, Build ${{ github.run_number }} ($(git rev-parse --short HEAD)). Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
+          VERSION=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' project.yml)
+          BUILT=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Payload/RouteSim.app/Info.plist)
+          [ -n "$VERSION" ] && [ "$VERSION" = "$BUILT" ]
+          NOTES="Unsignierte IPA, Version $VERSION, Build ${{ github.run_number }} ($(git rev-parse --short HEAD)). Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
           if [ "$TAG" = latest ]; then
             gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-            gh release create latest RouteSim.ipa --prerelease --title "RouteSim (neuester Build)" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release create latest RouteSim.ipa --prerelease --title "RouteSim $VERSION (neuester Build)" --notes "$NOTES" --target "$GITHUB_SHA"
           else
             gh release create "$TAG" RouteSim.ipa --title "RouteSim $TAG" --notes "$NOTES" || gh release upload "$TAG" RouteSim.ipa --clobber
           fi

@@ -73,10 +73,15 @@ struct SettingsView: View {
         }
 
         Section("Info") {
-            LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
+            LabeledContent("Version", value: version)
             Text("Fahrpläne: Transitous (transitous.org) mit Daten der Verkehrsunternehmen. Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL). Geräteverbindung: idevice (MIT).")
                 .font(.footnote).foregroundStyle(.secondary)
         }
+    }
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] ?? "?") (Build \(info?["CFBundleVersion"] ?? "?"))"
     }
 
     private var curveLabel: String {

@@ -20,7 +20,7 @@ extension TravelMode {
         case .walking: return .green
         case .cycling: return .orange
         case .driving: return Theme.accent
-        case .train: return .purple
+        case .train: return Color(red: 0.49, green: 0.34, blue: 0.96)
         }
     }
 }

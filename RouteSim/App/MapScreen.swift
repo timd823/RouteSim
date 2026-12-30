@@ -465,7 +465,7 @@ struct PlanSummary: View {
     var body: some View {
         HStack(spacing: 14) {
             Label(String(format: "%.1f km", locale: .current, plan.length / 1000), systemImage: "ruler")
-            if plan.mode == .train { Label("\(plan.stops.count) Halte", systemImage: "tram") }
+            if plan.mode == .train { Label(plan.stops.count == 1 ? "1 Halt" : "\(plan.stops.count) Halte", systemImage: "tram") }
             if let d = duration { Label(formatDuration(d), systemImage: "clock") }
             Spacer()
         }
