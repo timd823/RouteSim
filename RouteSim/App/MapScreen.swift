@@ -31,6 +31,7 @@ struct MapScreen: View {
     var body: some View {
         ZStack(alignment: .top) {
             map
+            statusBarFade
             VStack(spacing: 10) {
                 topBar
                 if planner.picking != .none { pickBanner }
@@ -69,6 +70,9 @@ struct MapScreen: View {
             } onStart: { trip in
                 planner.load(trip, settings: model.settings)
                 show(trip)
+                var trip = trip
+                // Its train has left already: the same journey from the first station, starting now.
+                if let plan = trip.plan, let t = plan.timetable, t.departure < Date() { trip.plan = plan.departing(at: Date()) }
                 start(trip)
             }
         }
@@ -79,6 +83,12 @@ struct MapScreen: View {
             }
         }
         .onChange(of: planner.picking) { _, new in if new == .none { pickingOnMap = false } }
+        .onChange(of: displayedPlan?.path, initial: true) { _, path in
+            line = path?.simplified(tolerance: 2).map(\.cl) ?? []
+        }
+        .onChange(of: phase) { _, new in
+            if new == .active && showsPlanner { planner.dropDepartedTrain(settings: model.settings) }
+        }
         .onChange(of: engine.simulated) { _, new in
             guard followVehicle, engine.isRunning, !planning, let c = new else { return }
             withAnimation(.linear(duration: 0.8)) { camera = driveCamera(at: c) }
@@ -89,6 +99,9 @@ struct MapScreen: View {
 
     /// The target is chosen by a tap on the map, not in the search sheet.
     @State private var pickingOnMap = false
+    /// The shown route, computed once instead of at every step of the simulation.
+    @State private var line: [CLLocationCoordinate2D] = []
+    @Environment(\.scenePhase) private var phase
 
     private var nextTarget: PickTarget {
         if planner.mode == .fixed { return .fixed }
@@ -159,7 +172,6 @@ struct MapScreen: View {
             Map(position: $camera) {
                 UserAnnotation()
                 if let plan = displayedPlan {
-                    let line = plan.path.points.map(\.cl)
                     MapPolyline(coordinates: line)
                         .stroke(.white, style: StrokeStyle(lineWidth: 10, lineCap: .round, lineJoin: .round))
                     MapPolyline(coordinates: line)
@@ -210,6 +222,19 @@ struct MapScreen: View {
             .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { _ in if followVehicle { followVehicle = false } })
             .ignoresSafeArea(edges: .top)
         }
+    }
+
+    /// Keeps the clock readable over street names.
+    private var statusBarFade: some View {
+        GeometryReader { geo in
+            let height = geo.safeAreaInsets.top + 8
+            Rectangle().fill(.ultraThinMaterial)
+                .mask(LinearGradient(stops: [.init(color: .black, location: 0.55), .init(color: .clear, location: 1)],
+                                     startPoint: .top, endPoint: .bottom))
+                .frame(height: height)
+                .offset(y: -geo.safeAreaInsets.top)
+        }
+        .allowsHitTesting(false)
     }
 
     // MARK: Top
@@ -651,8 +676,11 @@ private struct TrainOption: View {
                     Text(t.arrival, style: .time)
                 }
                 .font(.headline.monospacedDigit())
-                Text(candidate.title).font(.caption.weight(.medium)).lineLimit(1)
-                Text(stopsText).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                // The operator does not fit; it is in the description without times.
+                Text(candidate.title.components(separatedBy: " · ").first ?? candidate.title)
+                    .font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text("\(formatDuration(t.arrival.timeIntervalSince(t.departure))) · \(stopsText)")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
             } else {
                 Text(candidate.title).font(.subheadline.bold()).lineLimit(1)
                 Text(candidate.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
@@ -664,7 +692,7 @@ private struct TrainOption: View {
 
     private var stopsText: String {
         let n = candidate.plan.stations.count
-        return n == 0 ? "ohne Halt" : n == 1 ? "1 Zwischenhalt" : "\(n) Zwischenhalte"
+        return n == 0 ? "direkt" : n == 1 ? "1 Halt" : "\(n) Halte"
     }
 }
 
@@ -725,7 +753,7 @@ struct PlanSummary: View {
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(.secondary)
-        .task(id: "\(plan.name)\(plan.length)\(profile.cruiseKmh)\(plan.stops.count)\(plan.speedZones?.count ?? 0)") {
+        .task(id: "\(plan.name)\(plan.length)\(profile.cruiseKmh) \(profile.lateralAcceleration)\(plan.stops.count)\(plan.speedZones?.count ?? 0)") {
             guard plan.timetable == nil else { return }
             let p = plan, prof = profile
             try? await Task.sleep(for: .milliseconds(200)) // while the slider moves

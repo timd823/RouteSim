@@ -183,14 +183,10 @@ struct LiveHUD: View {
         case .braking: return "Bremst"
         case .dwelling:
             if let t = s.plannedDeparture { return "Abfahrt \(clockTime(t))" }
-            return "\(atSignal(s) ? "Rote Ampel" : "Hält") · \(Int(s.dwellRemaining.rounded())) s"
+            return "\(engine.isAtSignal ? "Rote Ampel" : "Hält") · \(Int(s.dwellRemaining.rounded())) s"
         case .stoppedByUser: return "Angehalten"
         case .finished: return "Am Ziel"
         }
-    }
-
-    private func atSignal(_ s: MotionSample) -> Bool {
-        engine.plan?.stops.contains { $0.isSignal && abs($0.distance - s.distanceTravelled) < 10 } ?? false
     }
 
     private func phaseIcon(_ p: MotionPhase) -> String {
@@ -262,6 +258,7 @@ struct PlaceSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var locating = false
     @State private var note: String?
+    @State private var failed: MKLocalSearchCompletion?
     @State private var location = CurrentLocation()
 
     var body: some View {
@@ -272,7 +269,9 @@ struct PlaceSearchSheet: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .overlay {
-                if !search.query.isEmpty && search.results.isEmpty { ContentUnavailableView.search(text: search.query) }
+                if !search.query.isEmpty && search.results.isEmpty {
+                    if search.isSearching { ProgressView() } else { ContentUnavailableView.search(text: search.query) }
+                }
             }
             .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Ort, Adresse, Bahnhof")
             .navigationTitle(title)
@@ -318,9 +317,16 @@ struct PlaceSearchSheet: View {
 
     private var results: some View {
         ForEach(search.results, id: \.self) { item in
-            row(item.title, item.subtitle.isEmpty ? nil : item.subtitle, icon: "mappin", color: PlanMode.fixed.tint) {
-                Task { if let place = await search.resolve(item) { pick(place) } }
+            let subtitle = item == failed ? "Konnte nicht geladen werden, bitte noch einmal tippen" : item.subtitle
+            row(item.title, subtitle.isEmpty ? nil : subtitle, icon: "mappin", color: PlanMode.fixed.tint) {
+                locating = true
+                failed = nil
+                Task {
+                    if let place = await search.resolve(item) { pick(place) } else { failed = item }
+                    locating = false
+                }
             }
+            .disabled(locating)
         }
     }
 

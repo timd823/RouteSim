@@ -7,7 +7,7 @@ options:
 settings:
   base:
     # Shown in the app and in the release title. Raise it with every change, see CLAUDE.md.
-    MARKETING_VERSION: "1.2.0"
+    MARKETING_VERSION: "1.2.1"
 packages:
   RouteSimCore:
     path: Packages/RouteSimCore

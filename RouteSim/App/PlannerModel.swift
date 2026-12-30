@@ -173,9 +173,17 @@ final class PlannerModel: ObservableObject {
         destination = Place(trip.destination)
         waypoints = trip.waypoints.map { Place($0) }
         followStreets = trip.followStreets
-        // Yesterday's train is gone; look for the next one.
-        let outdated = settings.trainTimetable && (trip.plan?.timetable.map { $0.arrival < Date() } ?? false)
-        if !outdated { preview = trip.plan }
+        // That train is gone; look for the next one.
+        if !(settings.trainTimetable && Self.departed(trip.plan)) { preview = trip.plan }
+    }
+
+    private static func departed(_ plan: RoutePlan?) -> Bool {
+        plan?.timetable.map { $0.departure < Date() } ?? false
+    }
+
+    /// Back in the app after a while: the planned train may have left.
+    func dropDepartedTrain(settings: AppSettings) {
+        if mode == .train, settings.trainTimetable, !busy, Self.departed(preview) { discard() }
     }
 
     // MARK: Route

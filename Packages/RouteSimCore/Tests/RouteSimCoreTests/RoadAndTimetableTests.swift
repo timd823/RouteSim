@@ -181,6 +181,35 @@ final class TimetableTests: XCTestCase {
         XCTAssertGreaterThan(sim.currentSpeed, 0)
     }
 
+    func testDelayAfterALongPause() {
+        var t = 0.0
+        let sim = MotionSimulator(plan: plan, profile: TravelMode.train.defaultProfile, followTimetable: true, now: { self.t0 + t })
+        while t < 300 { t += 1; sim.step(1) }
+        XCTAssertLessThan(sim.delay, 20)
+        sim.userBrake = true
+        while t < 1100 { t += 1; sim.step(1) }
+        sim.userBrake = false
+        while t < 1125 { t += 1; sim.step(1) }
+        let expected = 600 + sim.delay
+        XCTAssertGreaterThan(sim.delay, 400)
+        while sim.currentSample().phase != .dwelling { t += 1; sim.step(1) }
+        XCTAssertEqual(t, expected, accuracy: 60)
+    }
+
+    func testRoutesAreSavedCompactly() throws {
+        let path = Polyline((0..<2000).map { TestGeo.p(Double($0) * 50, Double($0 % 7)) })
+        let data = try JSONEncoder().encode(path)
+        XCTAssertLessThan(data.count, 25_000)
+        let back = try JSONDecoder().decode(Polyline.self, from: data)
+        XCTAssertEqual(back.points.count, path.points.count)
+        XCTAssertLessThan(zip(back.points, path.points).map { Geo.distance($0, $1) }.max()!, 0.02)
+        // Files of older versions.
+        let old = Data(#"{"points":[{"latitude":-52.5,"longitude":-13.25},{"latitude":-52.6,"longitude":-13.3}]}"#.utf8)
+        let p = try JSONDecoder().decode(Polyline.self, from: old)
+        XCTAssertEqual(p.points.map(\.latitude), [-52.5, -52.6])
+        XCTAssertEqual(try JSONDecoder().decode(Polyline.self, from: JSONEncoder().encode(p)).points.map(\.longitude), [-13.25, -13.3])
+    }
+
     func testDepartingNowKeepsTheTravelTimes() {
         let early = plan.departing(at: t0 - 3600)
         XCTAssertEqual(early.timetable, Timetable(departure: t0 - 3600, arrival: t0 - 3600 + 1920))

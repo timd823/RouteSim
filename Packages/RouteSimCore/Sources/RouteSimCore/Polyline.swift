@@ -103,19 +103,41 @@ public struct Polyline: Sendable, Equatable {
         return Polyline(out)
     }
 
+    /// Fewer points for drawing; stays within `tolerance` metres.
+    public func simplified(tolerance: Double) -> [Coordinate] { RoadData.simplify(points, tolerance: tolerance) }
+
     public func reversed() -> Polyline { Polyline(points.reversed()) }
 }
 
 extension Polyline: Codable {
-    private enum CodingKeys: String, CodingKey { case points }
+    /// `packed`: latitude and longitude as Int32 in units of 1e-7 degrees (1 cm). Routes have
+    /// thousands of points and are saved often. `points` is how versions up to 1.2.0 saved them.
+    private enum CodingKeys: String, CodingKey { case points, packed }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let data = try c.decodeIfPresent(Data.self, forKey: .packed) {
+            let bytes = [UInt8](data)
+            func value(_ i: Int) -> Double {
+                let bits = (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[i * 4 + $1]) << (8 * $1) }
+                return Double(Int32(bitPattern: bits)) / 1e7
+            }
+            self.init((0..<(bytes.count / 8)).map { Coordinate(latitude: value($0 * 2), longitude: value($0 * 2 + 1)) })
+            return
+        }
         self.init(try c.decode([Coordinate].self, forKey: .points))
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(points, forKey: .points)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(points.count * 8)
+        for p in points {
+            for v in [p.latitude, p.longitude] {
+                let bits = UInt32(bitPattern: Int32((v * 1e7).rounded()))
+                for k in 0..<4 { bytes.append(UInt8(truncatingIfNeeded: bits >> (8 * k))) }
+            }
+        }
+        try c.encode(Data(bytes), forKey: .packed)
     }
 }

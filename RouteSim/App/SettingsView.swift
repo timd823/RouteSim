@@ -14,6 +14,7 @@ struct SettingsView: View {
             }
             .backdrop(.purple)
             .navigationTitle("Einstellungen")
+            .onChange(of: engine.plan?.name) { gpxURL = nil }
         }
     }
 
@@ -32,9 +33,13 @@ struct SettingsView: View {
         Section {
             Toggle(isOn: $model.settings.trainTimetable) { Label("Nach Fahrplanzeit fahren", systemImage: "calendar.badge.clock") }
             if !model.settings.trainTimetable {
-                Stepper("Halt am Bahnhof: \(Int(model.settings.trainDwell)) s", value: $model.settings.trainDwell, in: 5...300, step: 5)
+                Stepper(value: $model.settings.trainDwell, in: 5...300, step: 5) {
+                    Label("Halt am Bahnhof: \(Int(model.settings.trainDwell)) s", systemImage: "timer")
+                }
             }
-            Stepper("Suchradius Bahnhof: \(model.settings.trainSearchRadius) m", value: $model.settings.trainSearchRadius, in: 200...2000, step: 100)
+            Stepper(value: $model.settings.trainSearchRadius, in: 200...2000, step: 100) {
+                Label("Bahnhofssuche: \(model.settings.trainSearchRadius) m", systemImage: "scope")
+            }
         } header: {
             Text("Zug")
         } footer: {
@@ -56,7 +61,7 @@ struct SettingsView: View {
         } header: {
             Text("Fahrt")
         } footer: {
-            Text("Dynamic Island und Sperrbildschirm zeigen nur Auto- und Zugfahrten. „Tempo an Apps melden“ braucht iOS 27.")
+            Text("Dynamic Island und Sperrbildschirm zeigen nur Auto- und Zugfahrten; die Knöpfe dort gehen nur bei entsperrtem iPhone. „Tempo an Apps melden“ braucht iOS 27.")
         }
 
         Section {

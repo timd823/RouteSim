@@ -15,7 +15,7 @@ struct RouteSimWidgets: WidgetBundle {
 struct DriveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: DriveActivityAttributes.self) { context in
-            DriveCard(attributes: context.attributes, state: context.state)
+            DriveCard(attributes: context.attributes, state: context.state, stale: context.isStale)
                 .padding(16)
                 .activityBackgroundTint(Color.black.opacity(0.55))
                 .activitySystemActionForegroundColor(.white)
@@ -34,7 +34,7 @@ struct DriveWidget: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     // The island is at most 160 points high, anything below is cut off.
                     VStack(spacing: 5) {
-                        NextRow(state: s)
+                        NextRow(state: s, stale: context.isStale)
                         DriveProgress(attributes: a, progress: s.progress)
                         DriveButtons(state: s).controlSize(.small)
                     }
@@ -62,6 +62,7 @@ private extension DriveActivityAttributes {
 private struct DriveCard: View {
     let attributes: DriveActivityAttributes
     let state: DriveActivityAttributes.ContentState
+    let stale: Bool
 
     var body: some View {
         VStack(spacing: 10) {
@@ -72,7 +73,7 @@ private struct DriveCard: View {
                 Spacer(minLength: 4)
                 ArrivalText(state: state)
             }
-            NextRow(state: state)
+            NextRow(state: state, stale: stale)
             DriveProgress(attributes: attributes, progress: state.progress)
             DriveButtons(state: state)
         }
@@ -140,10 +141,12 @@ private struct ArrivalText: View {
 
 private struct NextRow: View {
     let state: DriveActivityAttributes.ContentState
+    /// RouteSim has not reported for a while, e.g. because iOS ended it.
+    let stale: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(state.status).font(.caption.weight(.semibold))
+            Text(stale ? "RouteSim öffnen" : state.status).font(.caption.weight(.semibold))
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(.white.opacity(0.16), in: Capsule())
             Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary)

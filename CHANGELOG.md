@@ -4,8 +4,25 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 ## Als Nächstes
 
-- Feinschliff am Design und weitere Fehlersuche im iPhone-Simulator
 - Ideen: Fußweg zum Bahnhof mitsimulieren, Abfahrtszeit für Züge selbst wählen
+
+## 1.2.1
+
+**Behoben**
+
+- Hat ein Zug Verspätung, zum Beispiel nach „Anhalten“, stimmt die angezeigte Ankunft jetzt
+- „Sofort starten“ bei einem schon abgefahrenen Zug beginnt am ersten Bahnhof statt mitten auf der Strecke
+- Ist der geplante Zug inzwischen weg, sucht RouteSim beim Zurückkehren die nächsten
+- Dynamic Island und Sperrbildschirm zeigen kein veraltetes Tempo mehr, wenn iOS die App beendet hat. Weggewischt bleibt die Anzeige während der Fahrt weg.
+- Die Suche zeigt nicht mehr „Keine Ergebnisse“, während sie noch sucht
+- Der GPX-Export teilt nie mehr die vorherige Route
+
+**Schöner**
+
+- Lange Routen brauchen viel weniger Speicher und Rechenzeit, App-Start und Karte sind dadurch flüssiger
+- Zugauswahl mit Fahrzeit und Zugnummer
+- Uhrzeit oben bleibt über der Karte lesbar
+- Am Sperrbildschirm steht jetzt auch „Rote Ampel“
 
 ## 1.2.0
 

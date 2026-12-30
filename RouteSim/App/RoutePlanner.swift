@@ -91,9 +91,14 @@ enum RoutePlanner {
 @MainActor
 final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published var query = "" {
-        didSet { completer.queryFragment = query }
+        didSet {
+            isSearching = !query.isEmpty
+            if query.isEmpty { results = [] }
+            completer.queryFragment = query
+        }
     }
     @Published private(set) var results: [MKLocalSearchCompletion] = []
+    @Published private(set) var isSearching = false
     private let completer = MKLocalSearchCompleter()
 
     override init() {
@@ -108,12 +113,18 @@ final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDeleg
     }
 
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        let r = completer.results
-        Task { @MainActor in self.results = r }
+        let r = completer.results, more = completer.isSearching
+        Task { @MainActor in
+            self.results = r
+            self.isSearching = more
+        }
     }
 
     nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
-        Task { @MainActor in self.results = [] }
+        Task { @MainActor in
+            self.results = []
+            self.isSearching = false
+        }
     }
 
     func resolve(_ completion: MKLocalSearchCompletion) async -> Place? {

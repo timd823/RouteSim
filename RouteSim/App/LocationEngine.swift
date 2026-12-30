@@ -241,6 +241,12 @@ final class LocationEngine: ObservableObject {
         return plan?.stations.first { $0.distance > s.distanceTravelled + 1 }
     }
 
+    /// Standing at a red light, not at a station.
+    var isAtSignal: Bool {
+        guard let s = sample, s.phase == .dwelling else { return false }
+        return plan?.stops.contains { $0.isSignal && abs($0.distance - s.distanceTravelled) < 10 } ?? false
+    }
+
     private func updateArrival() {
         guard let s = sample, let plan, s.phase != .finished, s.lap == 0 else {
             if arrival != nil { arrival = nil }
@@ -249,8 +255,9 @@ final class LocationEngine: ObservableObject {
         }
         var end: Date?, next: Date?
         if simulator?.followsTimetable == true, let t = plan.timetable {
-            end = max(t.arrival, Date())
-            next = nextStation == nil ? nil : (s.plannedArrival ?? nextStation?.arrival)
+            let delay = simulator?.delay ?? 0
+            end = max(t.arrival + delay, Date())
+            next = nextStation == nil ? nil : (s.plannedArrival ?? nextStation?.arrival).map { $0 + delay }
         } else if let times {
             let wait = s.phase == .dwelling ? s.dwellRemaining : 0
             end = Date().addingTimeInterval(times.remaining(from: s.distanceTravelled) + wait)
@@ -275,7 +282,7 @@ final class LocationEngine: ObservableObject {
             case .accelerating, .cruising: status = "Fährt"
             case .braking: status = "Bremst"
             case .dwelling:
-                if let t = s.plannedDeparture { status = "Ab \(clockTime(t))" } else { status = "Hält" }
+                if let t = s.plannedDeparture { status = "Ab \(clockTime(t))" } else { status = isAtSignal ? "Rote Ampel" : "Hält" }
             case .stoppedByUser: status = "Angehalten"
             case .finished: status = "Angekommen"
             }
@@ -293,7 +300,8 @@ final class LocationEngine: ObservableObject {
             live.end()
             return
         }
-        guard !live.isActive, UIApplication.shared.applicationState != .background else { return }
+        // Swiped away: do not bring it back during this drive.
+        guard !live.isActive, !live.wasDismissed, UIApplication.shared.applicationState != .background else { return }
         live.start(DriveActivityAttributes(isTrain: plan.mode == .train, destination: plan.endName ?? "Ziel"), state: state)
     }
 

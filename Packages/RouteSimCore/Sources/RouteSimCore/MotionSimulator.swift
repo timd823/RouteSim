@@ -81,6 +81,8 @@ public final class MotionSimulator {
     private var segmentCruise: Double?
     private var segmentCap: Double?
     private var cruiseComputedAt = -Double.infinity
+    /// Seconds the train will reach the next station after its planned time.
+    public private(set) var delay = 0.0
     /// True while times from the timetable set the pace.
     public var followsTimetable: Bool { onTimetable }
 
@@ -159,6 +161,7 @@ public final class MotionSimulator {
     public func leaveTimetable() {
         guard onTimetable else { return }
         onTimetable = false
+        delay = 0
         if departureAt != nil {
             departureAt = nil
             dwellLeft = min(dwellLeft, 1)
@@ -393,7 +396,9 @@ extension MotionSimulator {
             let average = (end - s) / max(left, 60)
             segmentCap = max(80 / 3.6, min(needed * 1.15, average * 1.7))
         }
-        segmentCruise = min(needed, segmentCap ?? needed)
+        let speed = min(needed, segmentCap ?? needed)
+        segmentCruise = speed
+        delay = max(0, travelTime(from: s, to: end, startSpeed: v, cruise: speed) - left)
     }
 
     /// Lowest cruising speed (m/s) that covers the distance in the given time.

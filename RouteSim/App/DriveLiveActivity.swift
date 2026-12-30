@@ -16,6 +16,8 @@ final class DriveLiveActivity {
 
     var isActive: Bool { activity?.activityState == .active || activity?.activityState == .stale }
 
+    var wasDismissed: Bool { activity?.activityState == .dismissed }
+
     static func endAll() {
         for a in SystemActivity.activities {
             Task { await a.end(nil, dismissalPolicy: .immediate) }
@@ -33,8 +35,10 @@ final class DriveLiveActivity {
 
     /// Called every second; passes on only what is worth an update.
     func update(_ state: State) {
-        guard let activity, state != shown else { return }
+        guard let activity else { return }
         let age = Date().timeIntervalSince(shownAt)
+        // While standing nothing changes; a sign of life keeps the display from going stale.
+        guard state != shown || age > 45 else { return }
         let important = state.status != shown?.status || state.paused != shown?.paused
             || state.finished != shown?.finished || state.next != shown?.next || state.limit != shown?.limit
         guard important ? age >= 1 : age >= 2.5 else { return }
