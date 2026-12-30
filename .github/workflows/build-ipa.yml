@@ -37,7 +37,10 @@ jobs:
 
   ipa:
     name: Unsigned IPA
-    runs-on: macos-15
+    # macos-14 runners are usually free much sooner than macos-15; Xcode 16 there
+    # is enough for the iOS 17 target.
+    runs-on: macos-14
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -48,15 +51,16 @@ jobs:
           sudo xcode-select -s "$XCODE/Contents/Developer"
           xcodebuild -version
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
       - uses: actions/cache@v4
         id: idevice-cache
         with:
           path: Vendor/idevice
           key: idevice-ios-${{ hashFiles('scripts/build-idevice.sh') }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.idevice-cache.outputs.cache-hit != 'true'
+        with:
+          targets: aarch64-apple-ios
 
       - name: Build idevice for iOS
         if: steps.idevice-cache.outputs.cache-hit != 'true'
@@ -64,8 +68,9 @@ jobs:
 
       - name: Generate Xcode project
         run: |
-          brew install xcodegen
-          xcodegen generate
+          curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q xcodegen.zip -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
       - name: Build app
         run: |
