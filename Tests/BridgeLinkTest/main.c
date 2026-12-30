@@ -54,17 +54,19 @@ int main(void) {
             long took = (long)(time(NULL) - t0);
             printf("   -> %s after %lds: %s\n", hosts[i], took, err);
             CHECK(rc != 0 && s == NULL, "unreachable device fails");
-            CHECK(took <= 30, "fails within 30 s");
+            CHECK(took <= 6, "fails within 6 s");
 
             RSHeartbeat *hb = NULL;
             t0 = time(NULL);
             rc = rs_heartbeat_open(hosts[i], buf, n, &hb, err, sizeof err);
             CHECK(rc != 0 && hb == NULL, "heartbeat to unreachable device fails");
-            CHECK((long)(time(NULL) - t0) <= 30, "heartbeat fails within 30 s");
+            CHECK((long)(time(NULL) - t0) <= 6, "heartbeat fails within 6 s");
 
             mounted = 7;
+            t0 = time(NULL);
             rc = rs_ddi_status(hosts[i], buf, n, &mounted, err, sizeof err);
             CHECK(rc != 0 && mounted == 0, "ddi status to unreachable device fails");
+            CHECK((long)(time(NULL) - t0) <= 6, "ddi status fails within 6 s");
         }
     }
 

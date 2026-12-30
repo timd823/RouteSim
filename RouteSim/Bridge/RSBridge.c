@@ -4,8 +4,13 @@
 #include "idevice.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +57,52 @@ static int rs_take_err(IdeviceFfiError *e, char *err, size_t err_len, const char
     return code;
 }
 
+/// Quick TCP reachability check. The OS connect timeout can be minutes when the
+/// VPN is off; this fails within `timeout_ms` instead.
+static int rs_probe(const struct sockaddr_in *addr, int timeout_ms, char *err, size_t err_len) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        rs_write_err(err, err_len, "network", strerror(errno));
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    int rc = connect(fd, (const struct sockaddr *)addr, sizeof *addr);
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        rc = poll(&pfd, 1, timeout_ms);
+        if (rc == 0) {
+            close(fd);
+            rs_write_err(err, err_len, "network",
+                         "device not reachable (timeout) - is LocalDevVPN connected?");
+            return -2;
+        }
+        int so_err = 0;
+        socklen_t len = sizeof so_err;
+        if (rc < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "device not reachable (%s) - is LocalDevVPN connected?",
+                     strerror(so_err ? so_err : errno));
+            close(fd);
+            rs_write_err(err, err_len, "network", msg);
+            return -3;
+        }
+    } else if (rc != 0) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "device not reachable (%s) - is LocalDevVPN connected?",
+                 strerror(errno));
+        close(fd);
+        rs_write_err(err, err_len, "network", msg);
+        return -3;
+    }
+    close(fd);
+    return 0;
+}
+
 static int rs_make_provider(const char *ip, const uint8_t *pairing, size_t pairing_len,
                             const char *label, IdeviceProviderHandle **out,
                             char *err, size_t err_len) {
@@ -77,6 +128,12 @@ static int rs_make_provider(const char *ip, const uint8_t *pairing, size_t pairi
     int rc = rs_take_err(idevice_pairing_file_from_bytes(pairing, pairing_len, &pf),
                          err, err_len, "pairing file");
     if (rc != 0) {
+        return rc;
+    }
+
+    rc = rs_probe(&addr, 4000, err, err_len);
+    if (rc != 0) {
+        idevice_pairing_file_free(pf);
         return rc;
     }
 
