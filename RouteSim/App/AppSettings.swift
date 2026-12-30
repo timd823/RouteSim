@@ -79,7 +79,11 @@ enum PairingStore {
             .appendingPathComponent("pairingFile.plist")
     }
 
-    static func load() -> Data? { try? Data(contentsOf: url) }
+    /// The stored file, normalized for idevice (older imports are fixed on the fly).
+    static func load() -> Data? {
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        return (try? PairingFileNormalizer.normalize(raw)) ?? raw
+    }
 
     static var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
 
@@ -87,20 +91,28 @@ enum PairingStore {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: source)
-        try validate(data)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let normalized = try validate(data)
+        try normalized.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    /// A pairing file is a property list with a HostID and certificates.
-    static func validate(_ data: Data) throws {
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw DeviceError(message: "Das ist keine gültige Pairing-Datei (keine Property List).", code: -1)
+    /// Normalizes the file and lets idevice itself parse it, so a bad file is
+    /// rejected at import with a clear message instead of failing on connect.
+    @discardableResult
+    static func validate(_ data: Data) throws -> Data {
+        let normalized: Data
+        do {
+            normalized = try PairingFileNormalizer.normalize(data)
+        } catch {
+            throw DeviceError(message: String(describing: error), code: -1)
         }
-        let needed = ["HostID", "HostCertificate", "HostPrivateKey"]
-        let missing = needed.filter { plist[$0] == nil }
-        if !missing.isEmpty {
-            throw DeviceError(message: "Pairing-Datei unvollständig, es fehlt: \(missing.joined(separator: ", "))", code: -1)
+        var err = [CChar](repeating: 0, count: 512)
+        let rc = normalized.withUnsafeBytes { buf in
+            rs_pairing_check(buf.bindMemory(to: UInt8.self).baseAddress, buf.count, &err, err.count)
         }
+        if rc != 0 {
+            throw DeviceError(message: "Pairing-Datei wird nicht akzeptiert: \(String(cString: err))", code: rc)
+        }
+        return normalized
     }
 
     static func remove() { try? FileManager.default.removeItem(at: url) }

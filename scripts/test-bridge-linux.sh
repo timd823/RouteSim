@@ -10,4 +10,5 @@ cc -Wall -Wextra -Werror -std=c11 -D_DEFAULT_SOURCE \
   "$ROOT/RouteSim/Bridge/RSBridge.c" "$ROOT/Tests/BridgeLinkTest/main.c" \
   "$ROOT/Vendor/idevice/lib/libidevice_ffi.a" -lpthread -ldl -lm -o "$BIN"
 python3 "$ROOT/scripts/make-fake-pairing.py" "$FAKE"
-RS_FAKE_PAIRING="$FAKE" "$BIN"
+python3 "$ROOT/scripts/make-fake-pairing-strings.py" "$FAKE" "$FAKE.strings"
+RS_FAKE_PAIRING="$FAKE" RS_FAKE_PAIRING_STRINGS="$FAKE.strings" "$BIN"

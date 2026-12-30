@@ -45,6 +45,17 @@ int main(void) {
         size_t n = f ? fread(buf, 1, sizeof buf, f) : 0;
         if (f) fclose(f);
         CHECK(n > 0, "read fake pairing file");
+        CHECK(rs_pairing_check(buf, n, err, sizeof err) == 0, "idevice accepts valid pairing file");
+        CHECK(rs_pairing_check((const uint8_t *)"garbage", 7, err, sizeof err) != 0, "idevice rejects garbage");
+        const char *strfake = getenv("RS_FAKE_PAIRING_STRINGS");
+        if (strfake) {
+            FILE *g = fopen(strfake, "rb");
+            static uint8_t sbuf[65536];
+            size_t m = g ? fread(sbuf, 1, sizeof sbuf, g) : 0;
+            if (g) fclose(g);
+            rc = rs_pairing_check(sbuf, m, err, sizeof err);
+            printf("   -> certs as <string>: rc=%d %s\n", rc, rc ? err : "accepted");
+        }
 
         const char *hosts[] = {"127.0.0.1", "10.255.255.1"};
         for (int i = 0; i < 2; i++) {

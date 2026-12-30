@@ -20,6 +20,9 @@ typedef struct RSHeartbeat RSHeartbeat;
 /// Initialises logging and the network timeout once. Safe to call repeatedly.
 void rs_bridge_init(uint64_t timeout_seconds);
 
+/// Parses a pairing file with idevice without connecting. 0 = accepted.
+int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len);
+
 /// Opens a CoreDeviceProxy tunnel to the device at `ip` (e.g. "10.7.0.1" with
 /// LocalDevVPN) and connects to the DVT location simulation service.
 int rs_session_open(const char *ip, const uint8_t *pairing, size_t pairing_len,

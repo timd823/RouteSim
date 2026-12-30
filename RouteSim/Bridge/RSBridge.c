@@ -103,6 +103,20 @@ static int rs_probe(const struct sockaddr_in *addr, int timeout_ms, char *err, s
     return 0;
 }
 
+int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len) {
+    if (pairing == NULL || pairing_len == 0) {
+        rs_write_err(err, err_len, "pairing file", "empty file");
+        return -1;
+    }
+    IdevicePairingFile *pf = NULL;
+    int rc = rs_take_err(idevice_pairing_file_from_bytes(pairing, pairing_len, &pf), err, err_len,
+                         "pairing file");
+    if (pf != NULL) {
+        idevice_pairing_file_free(pf);
+    }
+    return rc;
+}
+
 static int rs_make_provider(const char *ip, const uint8_t *pairing, size_t pairing_len,
                             const char *label, IdeviceProviderHandle **out,
                             char *err, size_t err_len) {
