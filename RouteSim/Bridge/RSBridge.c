@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -730,4 +731,371 @@ void rs_heartbeat_close(RSHeartbeat *hb) {
     if (hb->handshake) rsd_handshake_free(hb->handshake);
     if (hb->adapter) adapter_free(hb->adapter);
     free(hb);
+}
+
+// MARK: - Pairing by code (this app is the "pairable host", the iPhone connects to it)
+
+/// Time between connecting and asking for the code. iOS may want the user to confirm first.
+#define RS_PAIR_HELLO_SECONDS 120
+#define RS_PAIR_MAX_WRONG_CODES 5
+// IdeviceError::RemotePairing / RemotePairingError::SrpAuthFailed in idevice.
+#define RS_IDEVICE_ERR_REMOTE_PAIRING 103
+#define RS_IDEVICE_SUB_SRP_AUTH_FAILED 6
+
+struct RSPairHost {
+    PairableHostHandle *handle;
+    char *service_id;
+    uint8_t *txt;
+    uintptr_t txt_len;
+    int listener;
+    uint16_t port;
+    struct in_addr device_ip; // s_addr 0 = none
+    int cancel_pipe[2];       // a byte in here = cancelled; it is never drained
+};
+
+static int64_t rs_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int rs_pair_fail_errno(const char *step, char *err, size_t err_len) {
+    rs_write_err(err, err_len, step, strerror(errno));
+    return -1;
+}
+
+static int rs_pair_listen(RSPairHost *h, char *err, size_t err_len) {
+    h->listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (h->listener < 0) {
+        return rs_pair_fail_errno("pairing listener", err, err_len);
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+#ifdef __APPLE__
+    addr.sin_len = sizeof addr;
+#endif
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    socklen_t len = sizeof addr;
+    if (bind(h->listener, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(h->listener, 4) != 0 ||
+        getsockname(h->listener, (struct sockaddr *)&addr, &len) != 0) {
+        return rs_pair_fail_errno("pairing listener", err, err_len);
+    }
+    // accept() must not block when a client is gone again after poll().
+    fcntl(h->listener, F_SETFL, fcntl(h->listener, F_GETFL, 0) | O_NONBLOCK);
+    h->port = ntohs(addr.sin_port);
+    return 0;
+}
+
+int rs_pair_host_create(const char *name, const char *device_ip, RSPairHost **out, char *err,
+                        size_t err_len) {
+    if (out == NULL || name == NULL || name[0] == '\0') {
+        rs_write_err(err, err_len, "pairing setup", "missing name or output");
+        return -1;
+    }
+    *out = NULL;
+    RSPairHost *h = calloc(1, sizeof *h);
+    if (h == NULL) {
+        rs_write_err(err, err_len, "pairing setup", "out of memory");
+        return -1;
+    }
+    h->listener = h->cancel_pipe[0] = h->cancel_pipe[1] = -1;
+    if (device_ip != NULL && inet_pton(AF_INET, device_ip, &h->device_ip) != 1) {
+        h->device_ip.s_addr = 0;
+    }
+
+    // Model NULL = a Mac identifier: iOS only offers to pair with computers. Not pinless,
+    // so the user has to confirm with a random code.
+    int rc = rs_take_err(pairable_host_prepare(name, NULL, false, &h->handle, &h->service_id,
+                                               &h->txt, &h->txt_len, NULL),
+                         err, err_len, "pairing setup");
+    if (rc == 0 && pipe(h->cancel_pipe) != 0) {
+        rc = rs_pair_fail_errno("pairing setup", err, err_len);
+    }
+    if (rc == 0) {
+        rc = rs_pair_listen(h, err, err_len);
+    }
+    if (rc != 0) {
+        rs_pair_host_free(h);
+        return rc;
+    }
+    *out = h;
+    return 0;
+}
+
+uint16_t rs_pair_host_port(const RSPairHost *h) { return h ? h->port : 0; }
+
+const char *rs_pair_host_service_id(const RSPairHost *h) { return h ? h->service_id : NULL; }
+
+const uint8_t *rs_pair_host_txt(const RSPairHost *h, size_t *len) {
+    if (len != NULL) {
+        *len = h ? h->txt_len : 0;
+    }
+    return h ? h->txt : NULL;
+}
+
+void rs_pair_host_cancel(RSPairHost *h) {
+    if (h != NULL) {
+        ssize_t ignored = write(h->cancel_pipe[1], "x", 1);
+        (void)ignored;
+    }
+}
+
+void rs_pair_host_free(RSPairHost *h) {
+    if (h == NULL) {
+        return;
+    }
+    if (h->listener >= 0) close(h->listener);
+    if (h->cancel_pipe[0] >= 0) close(h->cancel_pipe[0]);
+    if (h->cancel_pipe[1] >= 0) close(h->cancel_pipe[1]);
+    if (h->service_id) idevice_string_free(h->service_id);
+    if (h->txt) idevice_data_free(h->txt, h->txt_len);
+    if (h->handle) pairable_host_free(h->handle);
+    free(h);
+}
+
+void rs_pair_data_free(uint8_t *data, size_t len) {
+    if (data != NULL) {
+        idevice_data_free(data, len);
+    }
+}
+
+static int rs_pair_cancelled(const RSPairHost *h) {
+    struct pollfd p = {.fd = h->cancel_pipe[0], .events = POLLIN};
+    return poll(&p, 1, 0) > 0;
+}
+
+/// Is the other end of this connection this very phone? Pairing files are only useful for
+/// the phone itself, and nobody else on the Wi-Fi should get to see the code prompt.
+static int rs_pair_is_self(const RSPairHost *h, const struct sockaddr_in *peer) {
+    if ((ntohl(peer->sin_addr.s_addr) >> 24) == 127) {
+        return 1;
+    }
+    if (h->device_ip.s_addr != 0 && peer->sin_addr.s_addr == h->device_ip.s_addr) {
+        return 1;
+    }
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) {
+        return 0;
+    }
+    int found = 0;
+    for (struct ifaddrs *i = list; i != NULL && !found; i = i->ifa_next) {
+        if (i->ifa_addr != NULL && i->ifa_addr->sa_family == AF_INET) {
+            struct sockaddr_in own;
+            memcpy(&own, i->ifa_addr, sizeof own);
+            found = own.sin_addr.s_addr == peer->sin_addr.s_addr;
+        }
+    }
+    freeifaddrs(list);
+    return found;
+}
+
+/// pairable_host_accept_fd has neither a timeout nor a cancel. This thread watches one
+/// attempt and shuts the socket down when it was cancelled or took too long, which makes
+/// the pairing call return.
+typedef struct {
+    pthread_mutex_t lock;
+    RSPairHost *host;
+    int fd;
+    int finished_pipe[2];
+    int64_t deadline_ms; // moved further once the code is shown
+    int64_t total_deadline_ms;
+    unsigned code_seconds;
+    int code_shown;
+    int timed_out;
+    rs_pair_event_cb callback;
+    void *context;
+} RSPairAttempt;
+
+static void *rs_pair_watchdog(void *arg) {
+    RSPairAttempt *a = arg;
+    for (;;) {
+        pthread_mutex_lock(&a->lock);
+        int64_t left = a->deadline_ms - rs_now_ms();
+        if (left <= 0) {
+            a->timed_out = 1;
+        }
+        pthread_mutex_unlock(&a->lock);
+        if (left <= 0) {
+            break;
+        }
+        struct pollfd p[2] = {{.fd = a->finished_pipe[0], .events = POLLIN},
+                              {.fd = a->host->cancel_pipe[0], .events = POLLIN}};
+        // Wake up now and then, the deadline can move.
+        int rc = poll(p, 2, left < 500 ? (int)left : 500);
+        if (rc > 0 && p[0].revents != 0) {
+            return NULL;
+        }
+        if (rc > 0 && p[1].revents != 0) {
+            break;
+        }
+    }
+    shutdown(a->fd, SHUT_RDWR);
+    return NULL;
+}
+
+static void rs_pair_on_code(const char *code, void *context) {
+    RSPairAttempt *a = context;
+    pthread_mutex_lock(&a->lock);
+    a->code_shown = 1;
+    a->deadline_ms = rs_now_ms() + (int64_t)a->code_seconds * 1000;
+    if (a->deadline_ms > a->total_deadline_ms) {
+        a->deadline_ms = a->total_deadline_ms;
+    }
+    pthread_mutex_unlock(&a->lock);
+    if (a->callback != NULL) {
+        a->callback(RS_PAIR_EVENT_CODE, code, a->context);
+    }
+}
+
+/// One conversation on a connected socket. 0 = paired.
+static int rs_pair_attempt(RSPairAttempt *a, RpPairingFileHandle **file,
+                           RpPairingPeerDeviceC **peer, int *wrong_code, char *err,
+                           size_t err_len) {
+    *wrong_code = 0;
+    if (pipe(a->finished_pipe) != 0) {
+        return rs_pair_fail_errno("pairing", err, err_len);
+    }
+    pthread_mutex_init(&a->lock, NULL);
+    pthread_t watchdog;
+    int rc;
+    if (pthread_create(&watchdog, NULL, rs_pair_watchdog, a) != 0) {
+        rs_write_err(err, err_len, "pairing", "could not start watchdog");
+        rc = -1;
+    } else {
+        IdeviceFfiError *e =
+            pairable_host_accept_fd(a->host->handle, a->fd, rs_pair_on_code, a, peer, file);
+        ssize_t ignored = write(a->finished_pipe[1], "x", 1);
+        (void)ignored;
+        pthread_join(watchdog, NULL);
+        *wrong_code = e != NULL && e->code == RS_IDEVICE_ERR_REMOTE_PAIRING &&
+                      e->sub_code == RS_IDEVICE_SUB_SRP_AUTH_FAILED;
+        rc = rs_take_err(e, err, err_len, "pairing");
+        if (rc == 0 && *file == NULL) {
+            rs_write_err(err, err_len, "pairing", "no pairing file returned");
+            rc = -1;
+        }
+        if (rc != 0 && a->timed_out) {
+            rs_write_err(err, err_len, "pairing",
+                         a->code_shown ? "code was not entered in time" : "no answer");
+        }
+    }
+    pthread_mutex_destroy(&a->lock);
+    close(a->finished_pipe[0]);
+    close(a->finished_pipe[1]);
+    return rc;
+}
+
+int rs_pair_host_run(RSPairHost *h, unsigned total_seconds, unsigned code_seconds,
+                     rs_pair_event_cb callback, void *context, uint8_t **pairing,
+                     size_t *pairing_len, char *device_name, size_t device_name_len, char *err,
+                     size_t err_len) {
+    if (h == NULL || pairing == NULL || pairing_len == NULL) {
+        rs_write_err(err, err_len, "pairing", "missing host or output");
+        return -1;
+    }
+    *pairing = NULL;
+    *pairing_len = 0;
+    if (device_name != NULL && device_name_len > 0) {
+        device_name[0] = '\0';
+    }
+    int64_t deadline = rs_now_ms() + (int64_t)total_seconds * 1000;
+    int wrong_codes = 0;
+
+    for (;;) {
+        if (rs_pair_cancelled(h)) {
+            rs_write_err(err, err_len, "pairing", "cancelled");
+            return RS_PAIR_ERR_CANCELLED;
+        }
+        int64_t left = deadline - rs_now_ms();
+        if (left <= 0) {
+            rs_write_err(err, err_len, "pairing", "timeout");
+            return RS_PAIR_ERR_TIMEOUT;
+        }
+        struct pollfd p[2] = {{.fd = h->listener, .events = POLLIN},
+                              {.fd = h->cancel_pipe[0], .events = POLLIN}};
+        int ready = poll(p, 2, left < 1000 ? (int)left : 1000);
+        if (ready < 0 && errno != EINTR) {
+            return rs_pair_fail_errno("pairing listener", err, err_len);
+        }
+        if (ready <= 0 || p[1].revents != 0) {
+            continue;
+        }
+        if (p[0].revents & (POLLERR | POLLNVAL | POLLHUP)) {
+            rs_write_err(err, err_len, "pairing listener", "closed by the system");
+            return -1;
+        }
+
+        struct sockaddr_in peer_addr;
+        socklen_t len = sizeof peer_addr;
+        int fd = accept(h->listener, (struct sockaddr *)&peer_addr, &len);
+        if (fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED ||
+                errno == EINTR) {
+                continue;
+            }
+            return rs_pair_fail_errno("pairing listener", err, err_len);
+        }
+#ifdef SO_NOSIGPIPE
+        // Otherwise writing to a closed connection would kill the app.
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        char where[INET_ADDRSTRLEN] = "?";
+        inet_ntop(AF_INET, &peer_addr.sin_addr, where, sizeof where);
+        if (!rs_pair_is_self(h, &peer_addr)) {
+            close(fd);
+            if (callback) callback(RS_PAIR_EVENT_FOREIGN, where, context);
+            continue;
+        }
+        if (callback) callback(RS_PAIR_EVENT_CONNECTED, where, context);
+
+        RSPairAttempt attempt;
+        memset(&attempt, 0, sizeof attempt);
+        attempt.host = h;
+        attempt.fd = fd;
+        attempt.code_seconds = code_seconds;
+        attempt.total_deadline_ms = deadline;
+        attempt.deadline_ms = rs_now_ms() + RS_PAIR_HELLO_SECONDS * 1000;
+        if (attempt.deadline_ms > deadline) {
+            attempt.deadline_ms = deadline;
+        }
+        attempt.callback = callback;
+        attempt.context = context;
+
+        RpPairingFileHandle *file = NULL;
+        RpPairingPeerDeviceC *peer = NULL;
+        int wrong_code = 0;
+        char why[256] = "";
+        int rc = rs_pair_attempt(&attempt, &file, &peer, &wrong_code, why, sizeof why);
+        close(fd);
+
+        if (rc == 0) {
+            if (device_name != NULL && device_name_len > 0 && peer != NULL && peer->name) {
+                snprintf(device_name, device_name_len, "%s", peer->name);
+            }
+            uintptr_t bytes_len = 0;
+            rc = rs_take_err(rp_pairing_file_to_bytes(file, pairing, &bytes_len), err, err_len,
+                             "pairing file");
+            *pairing_len = bytes_len;
+        }
+        if (peer) rppairing_peer_device_free(peer);
+        if (file) {
+            rp_pairing_file_free(file);
+            return rc;
+        }
+        if (rs_pair_cancelled(h)) {
+            continue; // reported at the top of the loop
+        }
+        if (wrong_code) {
+            if (++wrong_codes >= RS_PAIR_MAX_WRONG_CODES) {
+                rs_write_err(err, err_len, "pairing", "wrong code entered too often");
+                return RS_PAIR_ERR_TOO_MANY_CODES;
+            }
+            if (callback) callback(RS_PAIR_EVENT_WRONG_CODE, why, context);
+        } else if (callback) {
+            callback(RS_PAIR_EVENT_ATTEMPT_FAILED, why, context);
+        }
+    }
 }

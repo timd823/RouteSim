@@ -57,6 +57,8 @@ final class LocationEngine: ObservableObject {
 
     private(set) var settings: AppSettings
     private let keeper = BackgroundKeeper()
+    /// Pairing needs the app awake in the background as well, with or without a simulation.
+    private var backgroundHeld = false
     private var link: DeviceLink?
     private var loop: Task<Void, Never>?
     private var loopID = 0
@@ -85,7 +87,7 @@ final class LocationEngine: ObservableObject {
         let audioChanged = new.backgroundAudio != settings.backgroundAudio
         let ipChanged = new.deviceIP != settings.deviceIP
         settings = new
-        if audioChanged { keeper.setAudio(new.backgroundAudio) }
+        if audioChanged { keeper.setAudio(new.backgroundAudio || backgroundHeld) }
         if ipChanged { dropLink(reason: "Geräte-IP geändert") }
         if let sim = simulator, let mode = plan?.mode {
             var p = new.profile(for: mode)
@@ -156,7 +158,7 @@ final class LocationEngine: ObservableObject {
         fixed = nil
         braking = false
         SimulationIntent.clear()
-        keeper.stop()
+        if !backgroundHeld { keeper.stop() }
         var cleared = false
         if let old {
             old.stopHeartbeat()
@@ -197,10 +199,44 @@ final class LocationEngine: ObservableObject {
         ensureLoop()
     }
 
+    func holdBackground(_ hold: Bool) {
+        backgroundHeld = hold
+        if hold {
+            keeper.start(audio: true)
+        } else if isRunning {
+            keeper.start(audio: settings.backgroundAudio)
+        } else {
+            keeper.stop()
+        }
+    }
+
+    /// A different pairing is stored now: reconnect with it if a simulation runs.
+    func pairingChanged() {
+        RemotePairingPort.invalidate()
+        dropLink(reason: "andere Kopplung")
+        failures = 0
+        nudge()
+    }
+
+    /// First connection with a fresh pairing; returns what to tell the user.
+    func connectAfterPairing() async -> String {
+        // Let iOS finish saving its side of the pairing.
+        await sleep(seconds: 1.5)
+        for attempt in 1...3 {
+            if let mounted = await checkDDI() {
+                return mounted
+                    ? "Verbindung klappt. Du kannst auf der Karte loslegen."
+                    : "Verbindung klappt. Es fehlt noch das Developer Disk Image: im Tab „Verbindung“ auf „Herunterladen & mounten“ tippen."
+            }
+            if attempt < 3 { await sleep(seconds: 2) }
+        }
+        return "Gekoppelt, aber die Verbindung klappt noch nicht: \(lastError ?? "unbekannter Fehler"). Ist LocalDevVPN an? Danach „Status prüfen“ tippen."
+    }
+
     // MARK: - Loop
 
     private func ensureLoop() {
-        keeper.start(audio: settings.backgroundAudio)
+        keeper.start(audio: settings.backgroundAudio || backgroundHeld)
         if loop == nil {
             loopID += 1
             let id = loopID
@@ -332,9 +368,10 @@ final class LocationEngine: ObservableObject {
         guard let pairing = PairingStore.load() else { fail("Keine Pairing-Datei importiert."); return nil }
         let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
-            let mounted = try await Task.detached {
+            let mounted = try await DeviceLink.bounded(timeout: 45) {
                 try DeviceLink.ddiMounted(ip: ip, pairing: pairing, rpPortOverride: rpPort)
-            }.value
+            }
+            if !isRunning { lastError = nil }
             append(mounted ? "Developer Disk Image ist gemountet." : "Developer Disk Image ist NICHT gemountet.")
             return mounted
         } catch {
@@ -349,10 +386,10 @@ final class LocationEngine: ObservableObject {
         do {
             let files = try await DDIDownloader.ensureFiles(progress: progress)
             progress("Mounte Image (kann eine Minute dauern)…")
-            try await Task.detached {
+            try await DeviceLink.bounded(timeout: 300) {
                 try DeviceLink.mountDDI(ip: ip, pairing: pairing, rpPortOverride: rpPort, image: files.image,
                                         trustCache: files.trustCache, manifest: files.manifest)
-            }.value
+            }
             append("Developer Disk Image gemountet.")
             return true
         } catch {

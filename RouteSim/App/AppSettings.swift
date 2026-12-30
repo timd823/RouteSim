@@ -78,10 +78,10 @@ struct AppSettings: Codable, Equatable {
 
 /// Stores the pairing file inside the app's Documents folder.
 enum PairingStore {
-    static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("pairingFile.plist")
-    }
+    private static let vault = PairingVault(
+        directory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+    private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    static var url: URL { vault.current }
 
     /// The stored file, normalized for idevice (older imports are fixed on the fly).
     static func load() -> Data? {
@@ -91,9 +91,14 @@ enum PairingStore {
 
     static var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
 
-    /// "StikDebug (RemotePairing)", "Klassisch (Lockdown)" or nil.
-    static var kindDescription: String? {
-        guard let raw = try? Data(contentsOf: url) else { return nil }
+    /// "Per Code gekoppelt", "StikDebug (RemotePairing)", "Klassisch (Lockdown)" or nil.
+    static var kindDescription: String? { describe(url) }
+    /// The same for the backup copy; nil when there is none.
+    static var backupDescription: String? { describe(vault.backup) }
+
+    private static func describe(_ file: URL) -> String? {
+        guard let raw = try? Data(contentsOf: file) else { return nil }
+        if PairingVault.isOwn(raw) { return "Per Code gekoppelt" }
         switch PairingFileNormalizer.kind(of: raw) {
         case .remote: return "StikDebug (RemotePairing)"
         case .lockdown: return "Klassisch (Lockdown)"
@@ -111,8 +116,15 @@ enum PairingStore {
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: source)
         let normalized = try validate(data)
-        try normalized.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try normalized.write(to: url, options: writeOptions)
     }
+
+    /// Stores the result of pairing by code; the previous file is kept as backup.
+    static func storePaired(_ data: Data) throws {
+        try vault.replace(with: try validate(data), options: writeOptions)
+    }
+
+    static func switchToBackup() throws { try vault.swap(options: writeOptions) }
 
     /// Normalizes the file and lets idevice itself parse it, so a bad file is
     /// rejected at import with a clear message instead of failing on connect.

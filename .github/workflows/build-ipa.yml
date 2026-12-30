@@ -31,7 +31,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build-idevice/target
-          key: idevice-native-${{ hashFiles('scripts/build-idevice.sh') }}
+          key: idevice-native-${{ hashFiles('scripts/build-idevice.sh', 'scripts/test-bridge-linux.sh') }}
       - name: C bridge tests
         run: ./scripts/test-bridge-linux.sh
 
@@ -90,6 +90,7 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             build | tee xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD" || true
           test -d build/Build/Products/Release-iphoneos/RouteSim.app
+          test -f build/Build/Products/Release-iphoneos/RouteSim.app/PlugIns/RouteSimWidget.appex/RouteSimWidget
 
       - name: Package unsigned IPA
         run: |

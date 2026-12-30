@@ -31,11 +31,14 @@
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>RouteSim bleibt im Hintergrund aktiv, damit der simulierte Standort nicht abbricht, wenn der Bildschirm gesperrt ist.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>RouteSim verbindet sich über LocalDevVPN mit diesem iPhone, um den Standort zu setzen.</string>
+	<string>RouteSim verbindet sich über LocalDevVPN mit diesem iPhone, um den Standort zu setzen, und macht sich beim Koppeln für die iOS-Einstellungen sichtbar.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotepairing._tcp</string>
+		<string>_remotepairing-pairable-host._tcp</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

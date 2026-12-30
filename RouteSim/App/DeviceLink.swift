@@ -120,6 +120,20 @@ final class DeviceLink: @unchecked Sendable {
         }
     }
 
+    /// The same for work without a link. On timeout the work is abandoned, not stopped.
+    static func bounded<T>(timeout: TimeInterval, _ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+            let once = Once()
+            DispatchQueue(label: "routesim.device.oneshot", qos: .userInitiated).async {
+                let result = Result { try work() }
+                if once.claim() { cont.resume(with: result) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if once.claim() { cont.resume(throwing: DeviceError.timeout) }
+            }
+        }
+    }
+
     // MARK: - Operations (called on the link queue through perform)
 
     func openIfNeeded() throws {

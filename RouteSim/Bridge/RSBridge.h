@@ -70,6 +70,60 @@ int rs_heartbeat_tick(RSHeartbeat *heartbeat, uint64_t *interval, char *err, siz
 
 void rs_heartbeat_close(RSHeartbeat *heartbeat);
 
+// MARK: Pairing by code (iOS 27+)
+//
+// The iPhone itself starts the pairing: RouteSim advertises a "pairable host" via
+// Bonjour (done by the caller), the user taps it in Settings > Privacy & Security >
+// Developer Mode, iOS connects to our listener and asks for the code we generated.
+
+typedef struct RSPairHost RSPairHost;
+
+/// Something connected and the pairing conversation starts. detail = peer address.
+#define RS_PAIR_EVENT_CONNECTED 1
+/// Show this code to the user. detail = 6 digits.
+#define RS_PAIR_EVENT_CODE 2
+/// The code typed on the iPhone was wrong; still listening, the next try gets a new code.
+#define RS_PAIR_EVENT_WRONG_CODE 3
+/// This attempt ended early (cancelled on the iPhone, connection lost); still listening.
+#define RS_PAIR_EVENT_ATTEMPT_FAILED 4
+/// Another device tried to pair and was turned away. detail = its address.
+#define RS_PAIR_EVENT_FOREIGN 5
+
+/// Called on the thread that runs rs_pair_host_run. `detail` is only valid during the call.
+typedef void (*rs_pair_event_cb)(int event, const char *detail, void *context);
+
+#define RS_PAIR_ERR_CANCELLED (-20)
+#define RS_PAIR_ERR_TIMEOUT (-21)
+#define RS_PAIR_ERR_TOO_MANY_CODES (-22)
+
+/// Creates a fresh host identity called `name` and a TCP listener on a free port.
+/// `device_ip` (may be NULL) is an extra address that counts as "this iPhone", because
+/// LocalDevVPN mirrors the phone under that address.
+int rs_pair_host_create(const char *name, const char *device_ip, RSPairHost **out, char *err,
+                        size_t err_len);
+
+uint16_t rs_pair_host_port(const RSPairHost *host);
+/// Bonjour instance name to advertise as _remotepairing-pairable-host._tcp.
+const char *rs_pair_host_service_id(const RSPairHost *host);
+/// TXT record as an XML property list (string values). Owned by the host.
+const uint8_t *rs_pair_host_txt(const RSPairHost *host, size_t *len);
+
+/// Waits for this iPhone and pairs with it. Blocks until it succeeded, was cancelled or
+/// `total_seconds` passed. Failed attempts are reported as events and do not end the wait.
+/// `code_seconds` limits how long one attempt may take once the code is shown.
+/// On success *pairing receives a remote pairing file (free with rs_pair_data_free) and
+/// `device_name` the iPhone's name.
+int rs_pair_host_run(RSPairHost *host, unsigned total_seconds, unsigned code_seconds,
+                     rs_pair_event_cb callback, void *context, uint8_t **pairing,
+                     size_t *pairing_len, char *device_name, size_t device_name_len, char *err,
+                     size_t err_len);
+
+/// Ends rs_pair_host_run promptly. Any thread, any time before rs_pair_host_free.
+void rs_pair_host_cancel(RSPairHost *host);
+/// Must not be called while rs_pair_host_run is still running.
+void rs_pair_host_free(RSPairHost *host);
+void rs_pair_data_free(uint8_t *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

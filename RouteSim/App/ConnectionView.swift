@@ -9,6 +9,7 @@ struct ConnectionView: View {
     @State private var importError: String?
     @State private var ddiStatus: String?
     @State private var ddiBusy = false
+    @State private var showPairing = false
 
     var body: some View {
         NavigationStack {
@@ -27,6 +28,23 @@ struct ConnectionView: View {
                 }
 
                 Section {
+                    Button {
+                        model.pairing.start()
+                        showPairing = true
+                    } label: { Label("Mit diesem iPhone koppeln", systemImage: "iphone.radiowaves.left.and.right") }
+                        .disabled(!PairingController.isSupported)
+                    if let backup = model.pairingBackupKind {
+                        Button("Zur vorherigen Kopplung wechseln (\(backup))") { model.switchPairing() }
+                    }
+                } header: {
+                    Text("Koppeln per Code")
+                } footer: {
+                    Text(PairingController.isSupported
+                         ? "Ganz ohne Computer und ohne Datei: RouteSim erscheint in den iOS-Einstellungen, du gibst einen Code ein, fertig. Eine vorhandene Pairing-Datei bleibt als Sicherungskopie erhalten."
+                         : "Geht erst ab iOS \(PairingProgress.minimumIOSVersion). Auf diesem iPhone läuft iOS \(UIDevice.current.systemVersion). Bitte stattdessen unten eine Pairing-Datei importieren.")
+                }
+
+                Section {
                     LabeledContent("Pairing-Datei", value: model.hasPairing ? (model.pairingKind ?? "Importiert") : "Fehlt")
                     Button(model.hasPairing ? "Pairing-Datei ersetzen" : "Pairing-Datei importieren") { importing = true }
                     if model.hasPairing {
@@ -37,7 +55,7 @@ struct ConnectionView: View {
                         .keyboardType(.numbersAndPunctuation)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    if model.pairingKind?.hasPrefix("StikDebug") == true {
+                    if model.pairingIsRemote {
                         LabeledContent("Pairing-Port") {
                             TextField("automatisch", value: $model.settings.remotePairingPort, format: .number.grouping(.never))
                                 .keyboardType(.numberPad)
@@ -79,7 +97,7 @@ struct ConnectionView: View {
                 Section("Einrichtung") {
                     step(1, "Entwicklermodus aktivieren: Einstellungen › Datenschutz & Sicherheit › Entwicklermodus.")
                     step(2, "LocalDevVPN installieren und einschalten.")
-                    step(3, "Pairing-Datei holen: in StikDebug „Export Pairing File“ › RouteSim, oder oben importieren.")
+                    step(3, "Oben „Mit diesem iPhone koppeln“ tippen (ab iOS 27). Oder eine Pairing-Datei holen: in StikDebug „Export Pairing File“ › RouteSim, oder oben importieren.")
                     step(4, "Developer Disk Image mounten.")
                     step(5, "Auf der Karte Standort oder Route wählen und starten.")
                 }
@@ -92,6 +110,7 @@ struct ConnectionView: View {
                 }
             }
             .navigationTitle("Verbindung")
+            .sheet(isPresented: $showPairing) { PairingView(pairing: model.pairing) }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .xml, .data, .item]) { result in
                 switch result {
                 case .success(let url):

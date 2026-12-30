@@ -11,8 +11,15 @@ final class AppModel: ObservableObject {
         }
     }
     let engine: LocationEngine
-    @Published var hasPairing = PairingStore.exists
-    @Published var pairingKind = PairingStore.kindDescription
+    @Published private(set) var hasPairing = PairingStore.exists
+    @Published private(set) var pairingKind = PairingStore.kindDescription
+    @Published private(set) var pairingIsRemote = PairingStore.isRemote
+    @Published private(set) var pairingBackupKind = PairingStore.backupDescription
+    /// "Mit diesem iPhone koppeln"
+    private(set) lazy var pairing = PairingController(engine: engine) { [weak self] in
+        self?.refreshPairing()
+        self?.engine.pairingChanged()
+    }
     /// Shown after a pairing file arrived via "Teilen"/"Öffnen in" (e.g. StikDebug export).
     @Published var importMessage: String?
 
@@ -21,8 +28,7 @@ final class AppModel: ObservableObject {
     func importPairing(from url: URL) -> Bool {
         do {
             try PairingStore.importFile(from: url)
-            hasPairing = true
-            pairingKind = PairingStore.kindDescription
+            refreshPairing()
             RemotePairingPort.invalidate()
             engine.append("Pairing-Datei importiert: \(pairingKind ?? "?")")
             engine.nudge()
@@ -36,8 +42,26 @@ final class AppModel: ObservableObject {
 
     func removePairing() {
         PairingStore.remove()
-        hasPairing = false
-        pairingKind = nil
+        refreshPairing()
+    }
+
+    /// Goes back to the pairing used before the last pairing by code (and forth again).
+    func switchPairing() {
+        do {
+            try PairingStore.switchToBackup()
+            refreshPairing()
+            engine.append("Kopplung gewechselt: \(pairingKind ?? "?")")
+            engine.pairingChanged()
+        } catch {
+            importMessage = "Wechseln fehlgeschlagen: \(error.localizedDescription)"
+        }
+    }
+
+    private func refreshPairing() {
+        hasPairing = PairingStore.exists
+        pairingKind = PairingStore.kindDescription
+        pairingIsRemote = PairingStore.isRemote
+        pairingBackupKind = PairingStore.backupDescription
     }
 
     init() {
@@ -70,6 +94,7 @@ struct RouteSimApp: App {
                     Text(model.importMessage ?? "")
                 }
                 .task {
+                    PairingLiveActivity.endAll()
                     _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
                     model.engine.resumeIfNeeded()
                 }
