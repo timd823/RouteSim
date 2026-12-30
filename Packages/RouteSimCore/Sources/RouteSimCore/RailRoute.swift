@@ -88,7 +88,7 @@ public enum RailRoute {
         public var errorDescription: String? {
             switch self {
             case .noRoutes:
-                return "Keine Zuglinie gefunden, die beide Orte verbindet. Wähle Orte direkt an Bahnhöfen oder vergrößere den Suchradius."
+                return "Keine Zugverbindung zwischen den beiden Orten gefunden. Wähle Orte näher an einem Bahnhof."
             case .badResponse(let m): return "Unerwartete Antwort von OpenStreetMap: \(m)"
             case .network(let m): return "OpenStreetMap nicht erreichbar: \(m)"
             }
@@ -271,7 +271,7 @@ public enum RailRoute {
         let startName = a.stop.name.isEmpty ? "Start" : a.stop.name
         let endName = b.stop.name.isEmpty ? "Ziel" : b.stop.name
         let title = tags["ref"].map { ref in "\(ref)" + (tags["operator"].map { " · \($0)" } ?? "") } ?? lineName
-        let subtitle = "\(startName) → \(endName) · \(stops.count) Zwischenhalte · \(String(format: "%.1f", slice.length / 1000)) km"
+        let subtitle = "\(startName) → \(endName) · \(haltText(stops.count)) · \(String(format: "%.1f", slice.length / 1000)) km"
 
         // Prefer real trains, connected geometry and stops close to the chosen places.
         let typePenalty: Double = routeType == "train" ? 0 : (routeType == "light_rail" ? 150 : 300)
@@ -282,6 +282,8 @@ public enum RailRoute {
         return Candidate(id: rel.id, title: title, subtitle: subtitle, routeType: routeType,
                          plan: plan, score: score, gapCount: gaps)
     }
+
+    static func haltText(_ n: Int) -> String { n == 1 ? "1 Zwischenhalt" : "\(n) Zwischenhalte" }
 
     private static func zip2(_ a: Double?, _ b: Double?) -> Coordinate? {
         guard let a, let b else { return nil }

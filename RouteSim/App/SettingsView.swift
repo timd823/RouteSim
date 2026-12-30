@@ -63,7 +63,7 @@ struct SettingsView: View {
 
                 Section("Info") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
-                    Text("Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL). Geräteverbindung: idevice (MIT).")
+                    Text("Fahrpläne: Transitous (transitous.org) mit Daten der Verkehrsunternehmen. Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL). Geräteverbindung: idevice (MIT).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

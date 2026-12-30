@@ -79,7 +79,7 @@ enum RoutePlanner {
     }
 
     static func trainRoutes(from: Place, to: Place, radius: Int) async throws -> [RailRoute.Candidate] {
-        try await RailRoute.search(from: from.coordinate, to: to.coordinate, radius: radius)
+        try await TrainSearch.search(from: from.coordinate, to: to.coordinate, radius: radius)
     }
 
     static func reverseName(_ c: Coordinate) async -> String {

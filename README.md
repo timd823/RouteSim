@@ -4,7 +4,7 @@ iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über 
 
 - **Fester Standort**: Punkt auf der Karte antippen oder suchen.
 - **Routen**: zu Fuß, mit dem Fahrrad, mit dem Auto (Apple-Karten-Routen), mit eigenen Zwischenpunkten oder als GPX-Import.
-- **Zug**: echte Bahnstrecken aus OpenStreetMap mit allen Zwischenhalten. Der Zug fährt die Gleise ab, bremst in Kurven, hält an jeder Station bis 0 km/h, wartet und beschleunigt wieder.
+- **Zug**: echte Verbindungen aus dem Fahrplan mit allen Zwischenhalten, auch mit Umstieg und wenn der Bahnhof einige Kilometer außerhalb liegt. Der Zug fährt die Gleise ab, bremst in Kurven, hält an jeder Station bis 0 km/h, wartet und beschleunigt wieder.
 - **Realistische Geschwindigkeit**: einstellbares Tempo, das sich auch während der Fahrt ändern lässt. Beschleunigen, Kurvenbremsung, leichte natürliche Tempo-Schwankung und ein Knopf „Bremsen & halten“.
 - **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App wird die letzte Sitzung fortgesetzt.
 - **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („iPhone bestätigt“).
@@ -34,7 +34,7 @@ Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloa
 
 | Pfad | Inhalt |
 | --- | --- |
-| `Packages/RouteSimCore` | Plattformunabhängiger Kern: Geometrie, Geschwindigkeitsprofil, Simulator, GPX, Zugrouten aus OpenStreetMap. Mit Tests. |
+| `Packages/RouteSimCore` | Plattformunabhängiger Kern: Geometrie, Geschwindigkeitsprofil, Simulator, GPX, Zugsuche (Transitous, OpenStreetMap). Mit Tests. |
 | `RouteSim/Bridge` | Kleine C-Schicht über [idevice](https://github.com/jkcoxson/idevice) (Tunnel, Standortdienst, Heartbeat, Disk-Image, Koppeln per Code). |
 | `RouteSim/App` | SwiftUI-App. |
 | `RouteSimWidget` | Live-Aktivität, die den Code beim Koppeln anzeigt. |
@@ -51,6 +51,6 @@ cd Packages/RouteSimCore && swift test      # oder: docker run --rm -v "$PWD":/p
 
 ## Hinweise
 
-- Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL), abgefragt über die Overpass API.
+- Zugverbindungen kommen vom freien Fahrplandienst [Transitous](https://transitous.org). Dafür werden Start und Ziel dorthin geschickt. Findet er nichts, sucht RouteSim in OpenStreetMap (© OpenStreetMap-Mitwirkende, ODbL) über die Overpass API.
 - idevice steht unter MIT-Lizenz. Bei Beiträgen zu idevice selbst gilt dessen [AI-Richtlinie](https://github.com/jkcoxson/idevice/blob/master/AI.md).
 - Nutze die App nur auf deinem eigenen Gerät und nicht, um andere Personen zu täuschen.
