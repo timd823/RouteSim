@@ -4,6 +4,9 @@ import RouteSimCore
 /// User settings, persisted as JSON in UserDefaults.
 struct AppSettings: Codable, Equatable {
     var deviceIP = "10.7.0.1"
+    /// Port of the remotepairing service for StikDebug pairing files; 0 = automatic.
+    var remotePairingPort: Int = 0
+    var rpPort: UInt16 { UInt16(clamping: max(0, remotePairingPort)) }
     /// Seconds between location updates while moving.
     var updateInterval: Double = 1.0
     /// Seconds between re-sends of a fixed location (also detects a dropped connection).
@@ -58,6 +61,7 @@ struct AppSettings: Codable, Equatable {
         let d = AppSettings()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceIP = (try? c.decode(String.self, forKey: .deviceIP)) ?? d.deviceIP
+        remotePairingPort = (try? c.decode(Int.self, forKey: .remotePairingPort)) ?? d.remotePairingPort
         updateInterval = (try? c.decode(Double.self, forKey: .updateInterval)) ?? d.updateInterval
         keepAliveInterval = (try? c.decode(Double.self, forKey: .keepAliveInterval)) ?? d.keepAliveInterval
         backgroundAudio = (try? c.decode(Bool.self, forKey: .backgroundAudio)) ?? d.backgroundAudio
@@ -86,6 +90,21 @@ enum PairingStore {
     }
 
     static var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// "StikDebug (RemotePairing)", "Klassisch (Lockdown)" or nil.
+    static var kindDescription: String? {
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        switch PairingFileNormalizer.kind(of: raw) {
+        case .remote: return "StikDebug (RemotePairing)"
+        case .lockdown: return "Klassisch (Lockdown)"
+        case nil: return "Unbekannt"
+        }
+    }
+
+    static var isRemote: Bool {
+        guard let raw = try? Data(contentsOf: url) else { return false }
+        return PairingFileNormalizer.kind(of: raw) == .remote
+    }
 
     static func importFile(from source: URL) throws {
         let scoped = source.startAccessingSecurityScopedResource()

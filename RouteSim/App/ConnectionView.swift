@@ -27,23 +27,28 @@ struct ConnectionView: View {
                 }
 
                 Section {
-                    LabeledContent("Pairing-Datei", value: model.hasPairing ? "Importiert" : "Fehlt")
+                    LabeledContent("Pairing-Datei", value: model.hasPairing ? (model.pairingKind ?? "Importiert") : "Fehlt")
                     Button(model.hasPairing ? "Pairing-Datei ersetzen" : "Pairing-Datei importieren") { importing = true }
                     if model.hasPairing {
-                        Button("Pairing-Datei löschen", role: .destructive) {
-                            PairingStore.remove()
-                            model.hasPairing = false
-                        }
+                        Button("Pairing-Datei löschen", role: .destructive) { model.removePairing() }
                     }
                     if let e = importError { Text(e).font(.footnote).foregroundStyle(.red) }
                     TextField("Geräte-IP", text: $model.settings.deviceIP)
                         .keyboardType(.numbersAndPunctuation)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    if model.pairingKind?.hasPrefix("StikDebug") == true {
+                        LabeledContent("Pairing-Port") {
+                            TextField("automatisch", value: $model.settings.remotePairingPort, format: .number.grouping(.never))
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("Zuletzt benutzt", value: RemotePairingPort.lastDescription)
+                    }
                 } header: {
                     Text("Gerät")
                 } footer: {
-                    Text("Mit LocalDevVPN ist die IP normalerweise 10.7.0.1. Die Pairing-Datei erstellst du einmal am Computer (z. B. mit jitterbugpair oder idevice_pair) oder übernimmst sie aus StikDebug/SideStore.")
+                    Text("Mit LocalDevVPN ist die IP normalerweise 10.7.0.1.\n\nAus StikDebug: Einstellungen › Pair a Device › Pair iPhone or iPad, danach „Export Pairing File“ tippen und im Teilen-Menü RouteSim wählen – die Datei wird automatisch übernommen. Klassische Pairing-Dateien (iloader, jitterbugpair, SideStore) funktionieren ebenfalls. Pairing-Port leer bzw. 0 lassen, dann sucht RouteSim ihn selbst (wie StikDebug).")
                 }
 
                 Section {
@@ -74,7 +79,7 @@ struct ConnectionView: View {
                 Section("Einrichtung") {
                     step(1, "Entwicklermodus aktivieren: Einstellungen › Datenschutz & Sicherheit › Entwicklermodus.")
                     step(2, "LocalDevVPN installieren und einschalten.")
-                    step(3, "Pairing-Datei oben importieren.")
+                    step(3, "Pairing-Datei holen: in StikDebug „Export Pairing File“ › RouteSim, oder oben importieren.")
                     step(4, "Developer Disk Image mounten.")
                     step(5, "Auf der Karte Standort oder Route wählen und starten.")
                 }
@@ -90,15 +95,8 @@ struct ConnectionView: View {
             .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .xml, .data, .item]) { result in
                 switch result {
                 case .success(let url):
-                    do {
-                        try PairingStore.importFile(from: url)
-                        model.hasPairing = true
-                        importError = nil
-                        engine.append("Pairing-Datei importiert")
-                        engine.nudge()
-                    } catch {
-                        importError = error.localizedDescription
-                    }
+                    importError = model.importPairing(from: url) ? nil : model.importMessage
+                    if importError != nil { model.importMessage = nil }
                 case .failure(let e):
                     importError = e.localizedDescription
                 }

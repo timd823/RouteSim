@@ -165,8 +165,8 @@ final class LocationEngine: ObservableObject {
         }
         if !cleared, let pairing = PairingStore.load() {
             // Fresh connection just for clearing, so the real location really comes back.
-            let fresh = DeviceLink(ip: settings.deviceIP, pairing: pairing)
-            cleared = (try? await fresh.perform(timeout: 10) { try $0.clearLocation() }) != nil
+            let fresh = DeviceLink(ip: settings.deviceIP, pairing: pairing, rpPortOverride: settings.rpPort)
+            cleared = (try? await fresh.perform(timeout: 25) { try $0.clearLocation() }) != nil
             fresh.markDead()
         }
         simulated = nil
@@ -218,7 +218,7 @@ final class LocationEngine: ObservableObject {
     private func currentLink() -> DeviceLink? {
         if let l = link, !l.isDead { return l }
         guard let pairing = PairingStore.load() else { return nil }
-        let l = DeviceLink(ip: settings.deviceIP, pairing: pairing)
+        let l = DeviceLink(ip: settings.deviceIP, pairing: pairing, rpPortOverride: settings.rpPort)
         l.onLog = { [weak self] msg in Task { @MainActor in self?.append(msg) } }
         link = l
         return l
@@ -255,7 +255,7 @@ final class LocationEngine: ObservableObject {
 
             if connection != .connected && !connection.isProblem { connection = .connecting }
             do {
-                try await link.perform(timeout: failures == 0 && connection == .connected ? 6 : 20) {
+                try await link.perform(timeout: failures == 0 && connection == .connected ? 6 : 30) {
                     try $0.setLocation(target.latitude, target.longitude)
                 }
                 guard alive() else { break }
@@ -330,9 +330,11 @@ final class LocationEngine: ObservableObject {
 
     func checkDDI() async -> Bool? {
         guard let pairing = PairingStore.load() else { fail("Keine Pairing-Datei importiert."); return nil }
-        let ip = settings.deviceIP
+        let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
-            let mounted = try await Task.detached { try DeviceLink.ddiMounted(ip: ip, pairing: pairing) }.value
+            let mounted = try await Task.detached {
+                try DeviceLink.ddiMounted(ip: ip, pairing: pairing, rpPortOverride: rpPort)
+            }.value
             append(mounted ? "Developer Disk Image ist gemountet." : "Developer Disk Image ist NICHT gemountet.")
             return mounted
         } catch {
@@ -343,12 +345,12 @@ final class LocationEngine: ObservableObject {
 
     func mountDDI(progress: @escaping @MainActor (String) -> Void) async -> Bool {
         guard let pairing = PairingStore.load() else { fail("Keine Pairing-Datei importiert."); return false }
-        let ip = settings.deviceIP
+        let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
             let files = try await DDIDownloader.ensureFiles(progress: progress)
             progress("Mounte Image (kann eine Minute dauern)…")
             try await Task.detached {
-                try DeviceLink.mountDDI(ip: ip, pairing: pairing, image: files.image,
+                try DeviceLink.mountDDI(ip: ip, pairing: pairing, rpPortOverride: rpPort, image: files.image,
                                         trustCache: files.trustCache, manifest: files.manifest)
             }.value
             append("Developer Disk Image gemountet.")

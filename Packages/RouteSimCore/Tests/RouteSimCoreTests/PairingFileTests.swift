@@ -42,4 +42,43 @@ final class PairingFileTests: XCTestCase {
     func testGarbage() {
         XCTAssertThrowsError(try PairingFileNormalizer.normalize(Data("hello".utf8)))
     }
+
+    func remote() -> [String: Any] {
+        ["public_key": Data(repeating: 1, count: 32), "private_key": Data(repeating: 2, count: 32),
+         "identifier": "8F1C-ID", "alt_irk": Data(repeating: 3, count: 16)]
+    }
+
+    func testRemotePassesThrough() throws {
+        let input = try PropertyListSerialization.data(fromPropertyList: remote(), format: .binary, options: 0)
+        XCTAssertEqual(PairingFileNormalizer.kind(of: input), .remote)
+        let out = try parse(PairingFileNormalizer.normalize(input))
+        XCTAssertEqual((out["public_key"] as? Data)?.count, 32)
+        XCTAssertEqual(out["identifier"] as? String, "8F1C-ID")
+        XCTAssertNil(out["HostID"])
+    }
+
+    func testRemoteKeysAsText() throws {
+        var r = remote()
+        r["public_key"] = Data(repeating: 1, count: 32).base64EncodedString()
+        r["private_key"] = String(repeating: "02", count: 32)
+        let input = try PropertyListSerialization.data(fromPropertyList: r, format: .xml, options: 0)
+        let out = try parse(PairingFileNormalizer.normalize(input))
+        XCTAssertEqual(out["public_key"] as? Data, Data(repeating: 1, count: 32))
+        XCTAssertEqual(out["private_key"] as? Data, Data(repeating: 2, count: 32))
+    }
+
+    func testRemoteBrokenKeyNamed() throws {
+        var r = remote()
+        r["private_key"] = Data(repeating: 2, count: 5)
+        let input = try PropertyListSerialization.data(fromPropertyList: r, format: .xml, options: 0)
+        XCTAssertThrowsError(try PairingFileNormalizer.normalize(input)) { e in
+            XCTAssertTrue(String(describing: e).contains("private_key"))
+        }
+    }
+
+    func testLockdownKind() throws {
+        let input = try PropertyListSerialization.data(fromPropertyList: record(certsAsStrings: false), format: .xml, options: 0)
+        XCTAssertEqual(PairingFileNormalizer.kind(of: input), .lockdown)
+        XCTAssertNil(PairingFileNormalizer.kind(of: Data("x".utf8)))
+    }
 }
