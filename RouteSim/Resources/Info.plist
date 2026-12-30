@@ -22,10 +22,6 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
-	<key>UIFileSharingEnabled</key>
-	<true/>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>RouteSim zeigt an, welchen Standort iOS gerade meldet, und bestätigt so die Simulation.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
@@ -39,43 +35,6 @@
 	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
-	<key>CFBundleDocumentTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleTypeName</key>
-			<string>Pairing-Datei</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>LSHandlerRank</key>
-			<string>Alternate</string>
-			<key>LSItemContentTypes</key>
-			<array>
-				<string>com.apple.property-list</string>
-				<string>com.routesim.mobiledevicepairing</string>
-			</array>
-		</dict>
-	</array>
-	<key>UTImportedTypeDeclarations</key>
-	<array>
-		<dict>
-			<key>UTTypeIdentifier</key>
-			<string>com.routesim.mobiledevicepairing</string>
-			<key>UTTypeDescription</key>
-			<string>Pairing-Datei</string>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>public.data</string>
-			</array>
-			<key>UTTypeTagSpecification</key>
-			<dict>
-				<key>public.filename-extension</key>
-				<array>
-					<string>mobiledevicepairing</string>
-					<string>mobiledevicepair</string>
-				</array>
-			</dict>
-		</dict>
-	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

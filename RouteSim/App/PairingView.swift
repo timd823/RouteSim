@@ -72,7 +72,7 @@ struct PairingView: View {
         case .failed(let message):
             Label("Koppeln fehlgeschlagen", systemImage: "xmark.circle.fill").foregroundStyle(.red)
             Text(message).font(.footnote)
-            Text("Deine bisherige Pairing-Datei ist unverändert.").font(.footnote).foregroundStyle(.secondary)
+            Text("Eine bisherige Kopplung bleibt unverändert.").font(.footnote).foregroundStyle(.secondary)
             Button("Noch einmal versuchen") { pairing.start() }
         }
         if let note = pairing.progress.note {

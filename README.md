@@ -24,9 +24,7 @@ Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloa
 
 1. **Entwicklermodus** einschalten: Einstellungen › Datenschutz & Sicherheit › Entwicklermodus.
 2. **LocalDevVPN** installieren und einschalten.
-3. **Koppeln** (ab iOS 27, ohne Computer und ohne Datei): Tab **Verbindung › Mit diesem iPhone koppeln**, dann in den iOS-Einstellungen unter **Datenschutz & Sicherheit › Entwicklermodus › Andere Geräte** auf **RouteSim** tippen und den 6-stelligen Code eingeben. Der Code erscheint in der Dynamic Island (Live-Aktivität) und zusätzlich als Mitteilung. Danach verbindet sich RouteSim selbst. Eine vorhandene Pairing-Datei bleibt als Sicherungskopie erhalten, zurück geht es mit **Zur vorherigen Kopplung wechseln**.
-
-   Alternativ eine **Pairing-Datei** holen, zum Beispiel mit StikDebug: **Einstellungen › Pair a Device › Pair iPhone or iPad**, danach **Export Pairing File** tippen und im Teilen-Menü **RouteSim** wählen. RouteSim übernimmt die Datei automatisch. Diese StikDebug-Dateien (RemotePairing) verbinden sich über den `remotepairing`-Dienst des iPhones; den Port sucht RouteSim selbst per Bonjour, wie StikDebug. Klassische Pairing-Dateien (iloader, `jitterbugpair`, SideStore) gehen weiterhin, auch über **Verbindung › Pairing-Datei importieren**.
+3. **Koppeln** (ab iOS 27, ohne Computer): Tab **Verbindung › Mit diesem iPhone koppeln**, dann in den iOS-Einstellungen unter **Datenschutz & Sicherheit › Entwicklermodus › Andere Geräte** auf **RouteSim** tippen und den 6-stelligen Code eingeben. Der Code erscheint in der Dynamic Island (Live-Aktivität) und zusätzlich als Mitteilung. Danach verbindet sich RouteSim selbst.
 4. **Developer Disk Image** mounten: Tab **Verbindung › Herunterladen & mounten**. Das muss nach jedem Neustart des iPhones wieder passieren.
 5. Auf der **Karte** einen Modus wählen, Start und Ziel setzen und **Losfahren** antippen.
 

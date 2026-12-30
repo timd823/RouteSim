@@ -267,7 +267,7 @@ final class LocationEngine: ObservableObject {
         while alive() {
             let started = Date()
             guard let link = currentLink() else {
-                fail("Keine Pairing-Datei importiert (Tab „Verbindung“).")
+                fail("Noch nicht gekoppelt (Tab „Verbindung“).")
                 await sleep(seconds: 3)
                 continue
             }
@@ -365,7 +365,7 @@ final class LocationEngine: ObservableObject {
     // MARK: - Developer disk image
 
     func checkDDI() async -> Bool? {
-        guard let pairing = PairingStore.load() else { fail("Keine Pairing-Datei importiert."); return nil }
+        guard let pairing = PairingStore.load() else { fail("Noch nicht gekoppelt."); return nil }
         let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
             let mounted = try await DeviceLink.bounded(timeout: 45) {
@@ -381,7 +381,7 @@ final class LocationEngine: ObservableObject {
     }
 
     func mountDDI(progress: @escaping @MainActor (String) -> Void) async -> Bool {
-        guard let pairing = PairingStore.load() else { fail("Keine Pairing-Datei importiert."); return false }
+        guard let pairing = PairingStore.load() else { fail("Noch nicht gekoppelt."); return false }
         let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
             let files = try await DDIDownloader.ensureFiles(progress: progress)

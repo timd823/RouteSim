@@ -4,6 +4,8 @@ import RouteSimCore
 
 /// Swift side of rs_pair_host_*: a listener on this iPhone that iOS pairs with.
 final class PairHost: @unchecked Sendable {
+    /// Shown in the iOS settings.
+    static let name = "RouteSim"
     /// Time to find RouteSim in the settings, and to type in one code.
     static let totalSeconds: UInt32 = 600
     static let codeSeconds: UInt32 = 180
@@ -16,7 +18,7 @@ final class PairHost: @unchecked Sendable {
     init(deviceIP: String) throws {
         var out: OpaquePointer?
         try DeviceLink.call { err, len in
-            rs_pair_host_create(PairingVault.hostName, deviceIP, &out, err, len)
+            rs_pair_host_create(Self.name, deviceIP, &out, err, len)
         }
         guard let handle = out else { throw DeviceError(message: "Koppeln konnte nicht vorbereitet werden.", code: -1) }
         var len = 0
@@ -76,7 +78,7 @@ final class PairHost: @unchecked Sendable {
             }
         }
         defer { rs_pair_data_free(bytes, len) }
-        guard let bytes, len > 0 else { throw DeviceError(message: "Leere Pairing-Datei erhalten.", code: -1) }
+        guard let bytes, len > 0 else { throw DeviceError(message: "Leere Kopplungsdaten erhalten.", code: -1) }
         return (Data(bytes: bytes, count: len), String(cString: name))
     }
 }

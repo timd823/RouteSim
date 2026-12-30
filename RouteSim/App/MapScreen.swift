@@ -216,7 +216,7 @@ struct MapScreen: View {
     }
 
     private var pairingHint: some View {
-        Text("Zuerst im Tab „Verbindung“ die Pairing-Datei importieren.")
+        Text("Zuerst im Tab „Verbindung“ dieses iPhone koppeln.")
             .font(.footnote).foregroundStyle(.orange)
     }
 

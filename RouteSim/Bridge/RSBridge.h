@@ -20,24 +20,16 @@ typedef struct RSHeartbeat RSHeartbeat;
 /// Initialises logging and the network timeout once. Safe to call repeatedly.
 void rs_bridge_init(uint64_t timeout_seconds);
 
-#define RS_PAIRING_INVALID 0
-/// Classic lockdown pairing record (jitterbugpair, iloader, SideStore).
-#define RS_PAIRING_LOCKDOWN 1
-/// RemotePairing file (StikDebug on-device pairing: public_key/private_key/identifier).
-#define RS_PAIRING_REMOTE 2
 /// Fallback port of the remotepairing service when Bonjour finds nothing.
 #define RS_RP_DEFAULT_PORT 49152
 
-/// Which kind of pairing file this is (RS_PAIRING_*).
-int rs_pairing_kind(const uint8_t *pairing, size_t pairing_len);
-
-/// Parses a pairing file (either kind) with idevice without connecting. 0 = accepted.
+/// Parses the result of rs_pair_host_run (a RemotePairing property list) with idevice
+/// without connecting. 0 = accepted.
 int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len);
 
 /// Opens a tunnel to the device at `ip` (e.g. "10.7.0.1" with LocalDevVPN) and
-/// connects to the DVT location simulation service. Lockdown pairing files use
-/// CoreDeviceProxy on port 62078; remote pairing files use the remotepairing
-/// service on `rp_port` (0 = RS_RP_DEFAULT_PORT). The same applies below.
+/// connects to the DVT location simulation service. `rp_port` is the port of the
+/// iPhone's remotepairing service (0 = RS_RP_DEFAULT_PORT). The same applies below.
 int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
                     RSSession **out, char *err, size_t err_len);
 
@@ -60,7 +52,7 @@ int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_
                  const uint8_t *build_manifest, size_t build_manifest_len,
                  char *err, size_t err_len);
 
-/// Lockdown heartbeat that keeps the network pairing session alive.
+/// Heartbeat that keeps the network pairing session alive.
 int rs_heartbeat_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
                       RSHeartbeat **out, char *err, size_t err_len);
 
@@ -111,7 +103,7 @@ const uint8_t *rs_pair_host_txt(const RSPairHost *host, size_t *len);
 /// Waits for this iPhone and pairs with it. Blocks until it succeeded, was cancelled or
 /// `total_seconds` passed. Failed attempts are reported as events and do not end the wait.
 /// `code_seconds` limits how long one attempt may take once the code is shown.
-/// On success *pairing receives a remote pairing file (free with rs_pair_data_free) and
+/// On success *pairing receives the pairing data (free with rs_pair_data_free) and
 /// `device_name` the iPhone's name.
 int rs_pair_host_run(RSPairHost *host, unsigned total_seconds, unsigned code_seconds,
                      rs_pair_event_cb callback, void *context, uint8_t **pairing,

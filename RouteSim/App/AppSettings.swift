@@ -4,7 +4,7 @@ import RouteSimCore
 /// User settings, persisted as JSON in UserDefaults.
 struct AppSettings: Codable, Equatable {
     var deviceIP = "10.7.0.1"
-    /// Port of the remotepairing service for StikDebug pairing files; 0 = automatic.
+    /// Port of the remotepairing service; 0 = automatic.
     var remotePairingPort: Int = 0
     var rpPort: UInt16 { UInt16(clamping: max(0, remotePairingPort)) }
     /// Seconds between location updates while moving.
@@ -76,77 +76,36 @@ struct AppSettings: Codable, Equatable {
     }
 }
 
-/// Stores the pairing file inside the app's Documents folder.
+/// Stores the pairing with this iPhone inside the app's Documents folder.
 enum PairingStore {
-    private static let vault = PairingVault(
-        directory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
-    private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-    static var url: URL { vault.current }
+    private static let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private static let url = folder.appendingPathComponent("pairingFile.plist")
+    /// Written by earlier versions, which could switch between two pairings.
+    private static let oldBackup = folder.appendingPathComponent("pairingFile.backup.plist")
 
-    /// The stored file, normalized for idevice (older imports are fixed on the fly).
+    /// nil when not paired, or when the file is one that is no longer supported.
     static func load() -> Data? {
-        guard let raw = try? Data(contentsOf: url) else { return nil }
-        return (try? PairingFileNormalizer.normalize(raw)) ?? raw
+        guard let data = try? Data(contentsOf: url), (try? validate(data)) != nil else { return nil }
+        return data
     }
 
-    static var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
+    static var exists: Bool { load() != nil }
 
-    /// "Per Code gekoppelt", "StikDebug (RemotePairing)", "Klassisch (Lockdown)" or nil.
-    static var kindDescription: String? { describe(url) }
-    /// The same for the backup copy; nil when there is none.
-    static var backupDescription: String? { describe(vault.backup) }
+    static func save(_ data: Data) throws {
+        try validate(data)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
 
-    private static func describe(_ file: URL) -> String? {
-        guard let raw = try? Data(contentsOf: file) else { return nil }
-        if PairingVault.isOwn(raw) { return "Per Code gekoppelt" }
-        switch PairingFileNormalizer.kind(of: raw) {
-        case .remote: return "StikDebug (RemotePairing)"
-        case .lockdown: return "Klassisch (Lockdown)"
-        case nil: return "Unbekannt"
+    private static func validate(_ data: Data) throws {
+        try DeviceLink.call { err, len in
+            data.withUnsafeBytes { rs_pairing_check($0.bindMemory(to: UInt8.self).baseAddress, $0.count, err, len) }
         }
     }
 
-    static var isRemote: Bool {
-        guard let raw = try? Data(contentsOf: url) else { return false }
-        return PairingFileNormalizer.kind(of: raw) == .remote
+    static func remove() {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: oldBackup)
     }
-
-    static func importFile(from source: URL) throws {
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: source)
-        let normalized = try validate(data)
-        try normalized.write(to: url, options: writeOptions)
-    }
-
-    /// Stores the result of pairing by code; the previous file is kept as backup.
-    static func storePaired(_ data: Data) throws {
-        try vault.replace(with: try validate(data), options: writeOptions)
-    }
-
-    static func switchToBackup() throws { try vault.swap(options: writeOptions) }
-
-    /// Normalizes the file and lets idevice itself parse it, so a bad file is
-    /// rejected at import with a clear message instead of failing on connect.
-    @discardableResult
-    static func validate(_ data: Data) throws -> Data {
-        let normalized: Data
-        do {
-            normalized = try PairingFileNormalizer.normalize(data)
-        } catch {
-            throw DeviceError(message: String(describing: error), code: -1)
-        }
-        var err = [CChar](repeating: 0, count: 512)
-        let rc = normalized.withUnsafeBytes { buf in
-            rs_pairing_check(buf.bindMemory(to: UInt8.self).baseAddress, buf.count, &err, err.count)
-        }
-        if rc != 0 {
-            throw DeviceError(message: "Pairing-Datei wird nicht akzeptiert: \(String(cString: err))", code: rc)
-        }
-        return normalized
-    }
-
-    static func remove() { try? FileManager.default.removeItem(at: url) }
 }
 
 /// What should be running; saved so the app can resume after iOS restarted it.

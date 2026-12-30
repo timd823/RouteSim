@@ -72,25 +72,14 @@ final class DeviceLink: @unchecked Sendable {
         }
     }
 
-    /// RS_PAIRING_LOCKDOWN, RS_PAIRING_REMOTE or RS_PAIRING_INVALID.
-    static func kind(of pairing: Data) -> Int32 {
-        withPairing(pairing) { p, n in rs_pairing_kind(p, n) }
-    }
-
-    /// The port to use for this pairing file: 0 (unused) for classic files, the
-    /// remotepairing port for StikDebug-style files. Blocking (Bonjour lookup).
-    static func port(for pairing: Data, manual: UInt16) -> UInt16 {
-        kind(of: pairing) == RS_PAIRING_REMOTE ? RemotePairingPort.resolve(manual: manual) : 0
-    }
-
-    /// Runs a connecting call; after a failure with a remote pairing file the cached
-    /// port is dropped, so the next attempt looks it up again.
-    static func connecting<T>(_ pairing: Data, manual: UInt16, _ body: (UInt16) throws -> T) throws -> T {
-        let port = Self.port(for: pairing, manual: manual)
+    /// Runs a connecting call with the remotepairing port (blocking Bonjour lookup). After a
+    /// failure the cached port is dropped, so the next attempt looks it up again.
+    static func connecting<T>(manual: UInt16, _ body: (UInt16) throws -> T) throws -> T {
+        let port = RemotePairingPort.resolve(manual: manual)
         do {
             return try body(port)
         } catch {
-            if port != 0 { RemotePairingPort.invalidate() }
+            RemotePairingPort.invalidate()
             throw error
         }
     }
@@ -140,7 +129,7 @@ final class DeviceLink: @unchecked Sendable {
         if session != nil { return }
         var out: OpaquePointer?
         let ip = self.ip
-        try Self.connecting(pairing, manual: rpPortOverride) { port in
+        try Self.connecting(manual: rpPortOverride) { port in
             try Self.withPairing(pairing) { p, n in
                 try Self.call { err, len in rs_session_open(ip, port, p, n, &out, err, len) }
             }
@@ -189,7 +178,7 @@ final class DeviceLink: @unchecked Sendable {
             while self?.shouldRunHeartbeat() == true {
                 var hb: OpaquePointer?
                 do {
-                    try Self.connecting(pairing, manual: manual) { port in
+                    try Self.connecting(manual: manual) { port in
                         try Self.withPairing(pairing) { p, n in
                             try Self.call { err, len in rs_heartbeat_open(ip, port, p, n, &hb, err, len) }
                         }
@@ -236,7 +225,7 @@ final class DeviceLink: @unchecked Sendable {
     static func ddiMounted(ip: String, pairing: Data, rpPortOverride: UInt16 = 0) throws -> Bool {
         rs_bridge_init(10)
         var mounted: Int32 = 0
-        try connecting(pairing, manual: rpPortOverride) { port in
+        try connecting(manual: rpPortOverride) { port in
             try withPairing(pairing) { p, n in
                 try call { err, len in rs_ddi_status(ip, port, p, n, &mounted, err, len) }
             }
@@ -248,7 +237,7 @@ final class DeviceLink: @unchecked Sendable {
                          image: Data, trustCache: Data, manifest: Data) throws {
         rs_bridge_init(60)
         defer { rs_bridge_init(10) }
-        try connecting(pairing, manual: rpPortOverride) { port in
+        try connecting(manual: rpPortOverride) { port in
             try withPairing(pairing) { p, n in
                 try withPairing(image) { ip_, iN in
                     try withPairing(trustCache) { tp, tN in

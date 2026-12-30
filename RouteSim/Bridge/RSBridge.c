@@ -26,7 +26,7 @@ struct RSSession {
 
 struct RSHeartbeat {
     HeartbeatClientHandle *client;
-    // Only set for remote pairing: the tunnel the client runs over.
+    // The tunnel the client runs over.
     AdapterHandle *adapter;
     RsdHandshakeHandle *handshake;
 };
@@ -111,43 +111,18 @@ static int rs_probe(const struct sockaddr_in *addr, int timeout_ms, char *err, s
     return 0;
 }
 
-int rs_pairing_kind(const uint8_t *pairing, size_t pairing_len) {
-    if (pairing == NULL || pairing_len == 0) {
-        return RS_PAIRING_INVALID;
-    }
-    IdevicePairingFile *pf = NULL;
-    IdeviceFfiError *e = idevice_pairing_file_from_bytes(pairing, pairing_len, &pf);
-    if (e == NULL) {
-        idevice_pairing_file_free(pf);
-        return RS_PAIRING_LOCKDOWN;
-    }
-    idevice_error_free(e);
-    RpPairingFileHandle *rp = NULL;
-    e = rp_pairing_file_from_bytes(pairing, pairing_len, &rp);
-    if (e == NULL) {
-        rp_pairing_file_free(rp);
-        return RS_PAIRING_REMOTE;
-    }
-    idevice_error_free(e);
-    return RS_PAIRING_INVALID;
-}
-
 int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len) {
     if (pairing == NULL || pairing_len == 0) {
-        rs_write_err(err, err_len, "pairing file", "empty file");
+        rs_write_err(err, err_len, "pairing", "empty file");
         return -1;
     }
-    if (rs_pairing_kind(pairing, pairing_len) != RS_PAIRING_INVALID) {
-        return 0;
+    RpPairingFileHandle *rp = NULL;
+    int rc = rs_take_err(rp_pairing_file_from_bytes(pairing, pairing_len, &rp), err, err_len,
+                         "pairing");
+    if (rp != NULL) {
+        rp_pairing_file_free(rp);
     }
-    // Report the classic parser's error; it is the more common format.
-    IdevicePairingFile *pf = NULL;
-    int rc = rs_take_err(idevice_pairing_file_from_bytes(pairing, pairing_len, &pf), err, err_len,
-                         "pairing file");
-    if (pf != NULL) {
-        idevice_pairing_file_free(pf);
-    }
-    return rc != 0 ? rc : -1;
+    return rc;
 }
 
 static int rs_parse_ip(const char *ip, uint16_t port, struct sockaddr_in *addr, char *err,
@@ -212,7 +187,7 @@ static void *rs_rp_worker(void *arg) {
     return NULL;
 }
 
-/// RemotePairing (StikDebug's on-device pairing): TCP -> RPPairing verify -> TLS-PSK
+/// RemotePairing: TCP -> RPPairing verify -> TLS-PSK
 /// tunnel -> RSD. Both outputs are owned by the caller.
 static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
                         size_t pairing_len, const char *label, AdapterHandle **adapter,
@@ -225,7 +200,7 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
     }
     RpPairingFileHandle *rp = NULL;
     int rc = rs_take_err(rp_pairing_file_from_bytes(pairing, pairing_len, &rp), err, err_len,
-                         "remote pairing file");
+                         "pairing");
     if (rc != 0) {
         return rc;
     }
@@ -282,7 +257,7 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
     if (job->error != NULL) {
         IdeviceFfiError *e = job->error;
         job->error = NULL;
-        rc = rs_take_err(e, err, err_len, "remote pairing tunnel (pairing file still valid?)");
+        rc = rs_take_err(e, err, err_len, "remote pairing tunnel (still paired?)");
     } else if (job->adapter == NULL || job->handshake == NULL) {
         rs_write_err(err, err_len, "remote pairing tunnel", "no tunnel handles returned");
         rc = -1;
@@ -297,38 +272,6 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
     return rc;
 }
 
-static int rs_make_provider(const char *ip, const uint8_t *pairing, size_t pairing_len,
-                            const char *label, IdeviceProviderHandle **out,
-                            char *err, size_t err_len) {
-    *out = NULL;
-    if (ip == NULL || pairing == NULL || pairing_len == 0) {
-        rs_write_err(err, err_len, "setup", "missing IP address or pairing file");
-        return -1;
-    }
-
-    struct sockaddr_in addr;
-    if (rs_parse_ip(ip, LOCKDOWN_PORT, &addr, err, err_len) != 0) {
-        return -1;
-    }
-
-    IdevicePairingFile *pf = NULL;
-    int rc = rs_take_err(idevice_pairing_file_from_bytes(pairing, pairing_len, &pf),
-                         err, err_len, "pairing file");
-    if (rc != 0) {
-        return rc;
-    }
-
-    rc = rs_probe(&addr, 4000, err, err_len);
-    if (rc != 0) {
-        idevice_pairing_file_free(pf);
-        return rc;
-    }
-
-    // The provider takes ownership of the pairing file, also on failure.
-    return rs_take_err(idevice_tcp_provider_new((const idevice_sockaddr *)&addr, pf, label, out),
-                       err, err_len, "provider");
-}
-
 /// Common tail: DVT remote server + location simulation over an open tunnel.
 static int rs_session_finish(RSSession *s, char *err, size_t err_len);
 
@@ -340,81 +283,20 @@ int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
     }
     *out = NULL;
     if (ip == NULL || pairing == NULL || pairing_len == 0) {
-        rs_write_err(err, err_len, "setup", "missing IP address or pairing file");
+        rs_write_err(err, err_len, "setup", "missing IP address or pairing");
         return -1;
-    }
-
-    if (rs_pairing_kind(pairing, pairing_len) == RS_PAIRING_REMOTE) {
-        RSSession *s = calloc(1, sizeof *s);
-        if (s == NULL) {
-            rs_write_err(err, err_len, "setup", "out of memory");
-            return -1;
-        }
-        int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &s->adapter,
-                              &s->handshake, err, err_len);
-        if (rc == 0) {
-            rc = rs_session_finish(s, err, err_len);
-        }
-        if (rc != 0) {
-            rs_session_close(s);
-            return rc;
-        }
-        *out = s;
-        return 0;
-    }
-
-    IdeviceProviderHandle *provider = NULL;
-    int rc = rs_make_provider(ip, pairing, pairing_len, "RouteSim", &provider, err, err_len);
-    if (rc != 0) {
-        return rc;
-    }
-
-    CoreDeviceProxyHandle *proxy = NULL;
-    rc = rs_take_err(core_device_proxy_connect(provider, &proxy), err, err_len,
-                     "CoreDeviceProxy (is LocalDevVPN on?)");
-    idevice_provider_free(provider);
-    if (rc != 0) {
-        return rc;
-    }
-
-    uint16_t rsd_port = 0;
-    rc = rs_take_err(core_device_proxy_get_server_rsd_port(proxy, &rsd_port), err, err_len,
-                     "RSD port");
-    if (rc != 0) {
-        core_device_proxy_free(proxy);
-        return rc;
     }
 
     RSSession *s = calloc(1, sizeof *s);
     if (s == NULL) {
-        core_device_proxy_free(proxy);
         rs_write_err(err, err_len, "setup", "out of memory");
         return -1;
     }
-
-    // Consumes the proxy.
-    rc = rs_take_err(core_device_proxy_create_tcp_adapter(proxy, &s->adapter), err, err_len,
-                     "tunnel");
-    if (rc != 0) {
-        free(s);
-        return rc;
+    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &s->adapter,
+                          &s->handshake, err, err_len);
+    if (rc == 0) {
+        rc = rs_session_finish(s, err, err_len);
     }
-
-    ReadWriteOpaque *stream = NULL;
-    rc = rs_take_err(adapter_connect(s->adapter, rsd_port, &stream), err, err_len, "RSD connect");
-    if (rc != 0) {
-        rs_session_close(s);
-        return rc;
-    }
-
-    // Consumes the stream.
-    rc = rs_take_err(rsd_handshake_new(stream, &s->handshake), err, err_len, "RSD handshake");
-    if (rc != 0) {
-        rs_session_close(s);
-        return rc;
-    }
-
-    rc = rs_session_finish(s, err, err_len);
     if (rc != 0) {
         rs_session_close(s);
         return rc;
@@ -493,51 +375,34 @@ int rs_ddi_status(const char *ip, uint16_t rp_port, const uint8_t *pairing, size
     }
     *mounted = 0;
 
-    if (rs_pairing_kind(pairing, pairing_len) == RS_PAIRING_REMOTE) {
-        AdapterHandle *adapter = NULL;
-        RsdHandshakeHandle *handshake = NULL;
-        int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &adapter,
-                              &handshake, err, err_len);
-        if (rc != 0) {
-            return rc;
-        }
-        ImageMounterHandle *mounter = NULL;
-        rc = rs_take_err(image_mounter_connect_rsd(adapter, handshake, &mounter), err, err_len,
-                         "image mounter");
-        if (rc == 0) {
-            rc = rs_count_images(mounter, mounted, err, err_len);
-            image_mounter_free(mounter);
-        }
-        rsd_handshake_free(handshake);
-        adapter_free(adapter);
-        return rc;
-    }
-
-    IdeviceProviderHandle *provider = NULL;
-    int rc = rs_make_provider(ip, pairing, pairing_len, "RouteSim", &provider, err, err_len);
+    AdapterHandle *adapter = NULL;
+    RsdHandshakeHandle *handshake = NULL;
+    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &adapter, &handshake,
+                          err, err_len);
     if (rc != 0) {
         return rc;
     }
-
     ImageMounterHandle *mounter = NULL;
-    rc = rs_take_err(image_mounter_connect(provider, &mounter), err, err_len,
-                     "image mounter (is LocalDevVPN on?)");
-    if (rc != 0) {
-        idevice_provider_free(provider);
-        return rc;
+    rc = rs_take_err(image_mounter_connect_rsd(adapter, handshake, &mounter), err, err_len,
+                     "image mounter");
+    if (rc == 0) {
+        rc = rs_count_images(mounter, mounted, err, err_len);
+        image_mounter_free(mounter);
     }
-
-    rc = rs_count_images(mounter, mounted, err, err_len);
-    image_mounter_free(mounter);
-    idevice_provider_free(provider);
+    rsd_handshake_free(handshake);
+    adapter_free(adapter);
     return rc;
 }
 
-static int rs_ddi_mount_rp(const char *ip, uint16_t rp_port, const uint8_t *pairing,
-                           size_t pairing_len, const uint8_t *image, size_t image_len,
-                           const uint8_t *trust_cache, size_t trust_cache_len,
-                           const uint8_t *build_manifest, size_t build_manifest_len,
-                           char *err, size_t err_len) {
+int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
+                 const uint8_t *image, size_t image_len,
+                 const uint8_t *trust_cache, size_t trust_cache_len,
+                 const uint8_t *build_manifest, size_t build_manifest_len,
+                 char *err, size_t err_len) {
+    if (image == NULL || trust_cache == NULL || build_manifest == NULL) {
+        rs_write_err(err, err_len, "mount", "missing image files");
+        return -1;
+    }
     AdapterHandle *adapter = NULL;
     RsdHandshakeHandle *handshake = NULL;
     int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &adapter, &handshake,
@@ -584,76 +449,6 @@ static int rs_ddi_mount_rp(const char *ip, uint16_t rp_port, const uint8_t *pair
     return rc;
 }
 
-int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                 const uint8_t *image, size_t image_len,
-                 const uint8_t *trust_cache, size_t trust_cache_len,
-                 const uint8_t *build_manifest, size_t build_manifest_len,
-                 char *err, size_t err_len) {
-    if (image == NULL || trust_cache == NULL || build_manifest == NULL) {
-        rs_write_err(err, err_len, "mount", "missing image files");
-        return -1;
-    }
-    if (rs_pairing_kind(pairing, pairing_len) == RS_PAIRING_REMOTE) {
-        return rs_ddi_mount_rp(ip, rp_port, pairing, pairing_len, image, image_len, trust_cache,
-                               trust_cache_len, build_manifest, build_manifest_len, err,
-                               err_len);
-    }
-
-    IdeviceProviderHandle *provider = NULL;
-    int rc = rs_make_provider(ip, pairing, pairing_len, "RouteSim", &provider, err, err_len);
-    if (rc != 0) {
-        return rc;
-    }
-
-    LockdowndClientHandle *lockdown = NULL;
-    rc = rs_take_err(lockdownd_connect(provider, &lockdown), err, err_len,
-                     "lockdown (is LocalDevVPN on?)");
-    if (rc != 0) {
-        idevice_provider_free(provider);
-        return rc;
-    }
-
-    IdevicePairingFile *pf = NULL;
-    rc = rs_take_err(idevice_pairing_file_from_bytes(pairing, pairing_len, &pf), err, err_len,
-                     "pairing file");
-    if (rc == 0) {
-        rc = rs_take_err(lockdownd_start_session(lockdown, pf), err, err_len, "lockdown session");
-        idevice_pairing_file_free(pf);
-    }
-
-    uint64_t chip_id = 0;
-    if (rc == 0) {
-        plist_t value = NULL;
-        rc = rs_take_err(lockdownd_get_value(lockdown, "UniqueChipID", NULL, &value), err,
-                         err_len, "UniqueChipID");
-        if (rc == 0 && value != NULL) {
-            plist_get_uint_val(value, &chip_id);
-            plist_free(value);
-        }
-        if (rc == 0 && chip_id == 0) {
-            rs_write_err(err, err_len, "UniqueChipID", "device returned no chip id");
-            rc = -1;
-        }
-    }
-    lockdownd_client_free(lockdown);
-
-    if (rc == 0) {
-        ImageMounterHandle *mounter = NULL;
-        rc = rs_take_err(image_mounter_connect(provider, &mounter), err, err_len, "image mounter");
-        if (rc == 0) {
-            rc = rs_take_err(image_mounter_mount_personalized(mounter, provider, image, image_len,
-                                                              trust_cache, trust_cache_len,
-                                                              build_manifest, build_manifest_len,
-                                                              NULL, chip_id),
-                             err, err_len, "mount developer disk image");
-            image_mounter_free(mounter);
-        }
-    }
-
-    idevice_provider_free(provider);
-    return rc;
-}
-
 int rs_heartbeat_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
                       size_t pairing_len, RSHeartbeat **out, char *err, size_t err_len) {
     if (out == NULL) {
@@ -662,47 +457,21 @@ int rs_heartbeat_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
     }
     *out = NULL;
 
-    if (rs_pairing_kind(pairing, pairing_len) == RS_PAIRING_REMOTE) {
-        RSHeartbeat *hb = calloc(1, sizeof *hb);
-        if (hb == NULL) {
-            rs_write_err(err, err_len, "setup", "out of memory");
-            return -1;
-        }
-        int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim-Heartbeat",
-                              &hb->adapter, &hb->handshake, err, err_len);
-        if (rc == 0) {
-            rc = rs_take_err(heartbeat_connect_rsd(hb->adapter, hb->handshake, &hb->client), err,
-                             err_len, "heartbeat");
-        }
-        if (rc != 0) {
-            rs_heartbeat_close(hb);
-            return rc;
-        }
-        *out = hb;
-        return 0;
-    }
-
-    IdeviceProviderHandle *provider = NULL;
-    int rc = rs_make_provider(ip, pairing, pairing_len, "RouteSim-Heartbeat", &provider, err,
-                              err_len);
-    if (rc != 0) {
-        return rc;
-    }
-
     RSHeartbeat *hb = calloc(1, sizeof *hb);
     if (hb == NULL) {
-        idevice_provider_free(provider);
         rs_write_err(err, err_len, "setup", "out of memory");
         return -1;
     }
-
-    rc = rs_take_err(heartbeat_connect(provider, &hb->client), err, err_len, "heartbeat");
-    idevice_provider_free(provider);
+    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim-Heartbeat", &hb->adapter,
+                          &hb->handshake, err, err_len);
+    if (rc == 0) {
+        rc = rs_take_err(heartbeat_connect_rsd(hb->adapter, hb->handshake, &hb->client), err,
+                         err_len, "heartbeat");
+    }
     if (rc != 0) {
-        free(hb);
+        rs_heartbeat_close(hb);
         return rc;
     }
-
     *out = hb;
     return 0;
 }

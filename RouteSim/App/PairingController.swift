@@ -127,7 +127,7 @@ final class PairingController: ObservableObject {
         clearNotification()
         do {
             let (file, name) = try result.get()
-            try PairingStore.storePaired(file)
+            try PairingStore.save(file)
             progress.apply(.paired(deviceName: name))
             engine.append("Gekoppelt mit \(name.isEmpty ? "diesem iPhone" : name)")
             live.end(state: Self.activityState(progress), alert: ("RouteSim ist gekoppelt", "Du kannst zu RouteSim zurückkehren."))

@@ -1,10 +1,10 @@
 import Foundation
 import Network
 
-/// Finds the port of the iPhone's own `_remotepairing._tcp` service, which StikDebug-style
-/// (RemotePairing) pairing files connect to. The port changes now and then, so it is
+/// Finds the port of the iPhone's own `_remotepairing._tcp` service, which RouteSim
+/// connects to. The port changes now and then, so it is
 /// looked up via Bonjour, cached, and looked up again after a failed connection.
-/// Falls back to 49152 when nothing is found, like StikDebug.
+/// Falls back to 49152 when nothing is found.
 final class RemotePairingPort: @unchecked Sendable {
     static let fallback: UInt16 = UInt16(RS_RP_DEFAULT_PORT)
 
