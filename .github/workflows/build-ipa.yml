@@ -37,9 +37,8 @@ jobs:
 
   ipa:
     name: Unsigned IPA
-    # macos-14 runners are usually free much sooner than macos-15; Xcode 16 there
-    # is enough for the iOS 17 target.
-    runs-on: macos-14
+    # macos-26: newest runner image (macos-14 is retired, macos-15 queues at times).
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
