@@ -78,10 +78,6 @@ enum RoutePlanner {
                          startName: waypoints.first!.name, endName: waypoints.last!.name)
     }
 
-    static func trainRoutes(from: Place, to: Place, radius: Int) async throws -> [RailRoute.Candidate] {
-        try await TrainSearch.search(from: from.coordinate, to: to.coordinate, radius: radius)
-    }
-
     static func reverseName(_ c: Coordinate) async -> String {
         let geocoder = CLGeocoder()
         if let p = try? await geocoder.reverseGeocodeLocation(CLLocation(latitude: c.latitude, longitude: c.longitude)).first {

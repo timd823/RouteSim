@@ -36,6 +36,12 @@ public struct MotionSample: Sendable, Equatable {
     /// Seconds left standing at the current stop.
     public var dwellRemaining: Double
     public var lap: Int
+    /// Speed limit here in km/h, if known.
+    public var speedLimit: Double?
+    /// Driving by timetable: planned arrival at the next station.
+    public var plannedArrival: Date?
+    /// Driving by timetable and standing: planned departure.
+    public var plannedDeparture: Date?
 
     public var speedKmh: Double { speed * 3.6 }
 }
@@ -66,14 +72,27 @@ public final class MotionSimulator {
     private var lap = 0
     private var finished = false
     private var lastPhase: MotionPhase = .accelerating
-    private let originalPlan: RoutePlan
+    private var originalPlan: RoutePlan
 
-    public init(plan: RoutePlan, profile: MotionProfile, endBehavior: EndBehavior = .stay) {
+    // Driving by timetable.
+    private let now: () -> Date
+    private var onTimetable = false
+    private var departureAt: Date?
+    private var segmentCruise: Double?
+    private var segmentCap: Double?
+    private var cruiseComputedAt = -Double.infinity
+    /// True while times from the timetable set the pace.
+    public var followsTimetable: Bool { onTimetable }
+
+    public init(plan: RoutePlan, profile: MotionProfile, endBehavior: EndBehavior = .stay,
+                followTimetable: Bool = false, now: @escaping () -> Date = { Date() }) {
+        self.now = now
         self.originalPlan = plan
         self.plan = plan
         self.profile = profile.sanitized
         self.endBehavior = endBehavior
         (path, stops, envelope) = Self.prepare(plan: plan, profile: profile.sanitized, endBehavior: endBehavior)
+        if followTimetable { joinTimetable() }
     }
 
     private static func prepare(plan: RoutePlan, profile: MotionProfile, endBehavior: EndBehavior)
@@ -87,7 +106,8 @@ public final class MotionSimulator {
         }.filter { $0.distance > 0 && $0.distance < path.length }
         // Curves only. Stops (and the route end) are braked for analytically in step(),
         // so a stop that was just left can never hold the vehicle at 0.
-        let env = SpeedEnvelope(path: path, stops: [], profile: profile, stopAtEnd: false)
+        let env = SpeedEnvelope(path: path, stops: [], profile: profile, stopAtEnd: false,
+                                zones: plan.speedZones ?? [])
         return (path, snapped, env)
     }
 
@@ -121,8 +141,34 @@ public final class MotionSimulator {
         }
     }
 
+    /// Takes over speed limits and red lights that arrived after the start.
+    /// Returns false when the plan is not the same way or the first run is over.
+    @discardableResult
+    public func adopt(_ new: RoutePlan) -> Bool {
+        guard lap == 0, !finished, new.path == originalPlan.path else { return false }
+        originalPlan = new
+        plan = new
+        (path, stops, envelope) = Self.prepare(plan: new, profile: profile, endBehavior: endBehavior)
+        // Too close to stop in time: drive past it.
+        let reach = s + 1.3 * v * v / (2 * profile.deceleration) + 0.5
+        nextStopIndex = stops.firstIndex { $0.distance > ($0.isSignal ? reach : s + 0.5) } ?? stops.count
+        return true
+    }
+
+    /// Goes on without the timetable, a waiting train leaves at once.
+    public func leaveTimetable() {
+        guard onTimetable else { return }
+        onTimetable = false
+        if departureAt != nil {
+            departureAt = nil
+            dwellLeft = min(dwellLeft, 1)
+        }
+    }
+
     /// Jumps to a fraction (0...1) of the route, standing still.
     public func seek(fraction: Double) {
+        onTimetable = false
+        departureAt = nil
         s = min(max(0, fraction), 1) * path.length
         v = 0
         dwellLeft = 0
@@ -131,7 +177,7 @@ public final class MotionSimulator {
     }
 
     private func cruiseNow() -> Double {
-        let base = profile.cruise
+        let base = (onTimetable ? segmentCruise : nil) ?? profile.cruise
         guard profile.speedVariation > 0 else { return base }
         // Smooth, deterministic wobble so the speed looks human, not robotic.
         let w = 0.6 * sin(clock / 23.0) + 0.4 * sin(clock / 7.3 + 1.3)
@@ -150,7 +196,10 @@ public final class MotionSimulator {
             phase: phase,
             nextStop: next,
             dwellRemaining: dwellLeft,
-            lap: lap
+            lap: lap,
+            speedLimit: plan.speedLimit(at: s),
+            plannedArrival: onTimetable ? (next?.arrival ?? (next == nil ? plan.timetable?.arrival : nil)) : nil,
+            plannedDeparture: onTimetable && dwellLeft > 0 ? departureAt : nil
         )
     }
 
@@ -162,19 +211,31 @@ public final class MotionSimulator {
         guard path.points.count >= 2, dt > 0, !finished else { return currentSample() }
 
         if dwellLeft > 0 {
-            dwellLeft = max(0, dwellLeft - dt)
+            // The clock decides, so a dropped connection does not make the train late.
+            if let departureAt { dwellLeft = max(0, departureAt.timeIntervalSince(now())) } else { dwellLeft = max(0, dwellLeft - dt) }
             v = 0
             lastPhase = .dwelling
-            if dwellLeft == 0 { lastPhase = .accelerating }
+            if dwellLeft == 0 {
+                lastPhase = .accelerating
+                departureAt = nil
+                segmentCap = nil
+                cruiseComputedAt = -.infinity
+            }
             return currentSample()
         }
 
         let nextStop = nextStopIndex < stops.count ? stops[nextStopIndex].distance : path.length
         let toStop = nextStop - s
+        if onTimetable { updateSegmentCruise(to: nextStop) }
 
         // Fastest speed from which the next stop can still be reached with normal braking.
         let stopLimit = sqrt(2 * profile.deceleration * max(0, toStop - 0.5 * v * dt))
-        var target = min(cruiseNow(), envelope.allowed(at: min(path.length, s + v * dt)), stopLimit)
+        var allowed = envelope.allowed(at: min(path.length, s + v * dt))
+        if plan.speedZones != nil && profile.speedVariation > 0 {
+            // Nobody holds the limit to the decimal: stay a little below it.
+            allowed *= 1 - profile.speedVariation * (0.5 + 0.5 * sin(clock / 17.0))
+        }
+        var target = min(cruiseNow(), allowed, stopLimit)
         if userBrake { target = 0 }
 
         var newV: Double
@@ -222,6 +283,12 @@ public final class MotionSimulator {
             dwellLeft = stop.dwell ?? profile.stopDwell
             // Even with no dwell the speed visibly touches 0 for a moment.
             if dwellLeft <= 0 { dwellLeft = 1 }
+            if onTimetable, let planned = stop.departure {
+                // Also a late train opens its doors for a moment.
+                let leave = max(planned, now().addingTimeInterval(20))
+                departureAt = leave
+                dwellLeft = leave.timeIntervalSince(now())
+            }
             lastPhase = .dwelling
             return
         }
@@ -241,6 +308,9 @@ public final class MotionSimulator {
     }
 
     private func restartLap() {
+        // Times only fit the first run.
+        onTimetable = false
+        departureAt = nil
         lap += 1
         s = 0
         v = 0
@@ -260,5 +330,100 @@ public final class MotionSimulator {
             out.append((t, sim.step(dt)))
         }
         return out
+    }
+}
+
+// MARK: - Timetable
+
+extension MotionSimulator {
+    /// Puts the train where it is right now according to the timetable.
+    private func joinTimetable() {
+        guard let times = plan.timetable, path.length > 0 else { return }
+        let t = now()
+        guard t < times.arrival else { return } // already over: just drive
+        onTimetable = true
+        if t < times.departure {
+            wait(until: times.departure)
+            return
+        }
+        var from = (s: 0.0, time: times.departure)
+        for (i, stop) in stops.enumerated() {
+            guard let arrival = stop.arrival ?? stop.departure, let departure = stop.departure ?? stop.arrival else { continue }
+            if t < arrival {
+                s = between(from, (stop.distance, arrival), at: t)
+                nextStopIndex = stops.firstIndex { $0.distance > s + 0.5 } ?? i
+                return
+            }
+            if t < departure {
+                s = stop.distance
+                nextStopIndex = i + 1
+                wait(until: departure)
+                return
+            }
+            from = (stop.distance, departure)
+        }
+        s = between(from, (path.length, times.arrival), at: t)
+        nextStopIndex = stops.firstIndex { $0.distance > s + 0.5 } ?? stops.count
+    }
+
+    private func wait(until time: Date) {
+        departureAt = time
+        dwellLeft = max(1, time.timeIntervalSince(now()))
+        lastPhase = .dwelling
+    }
+
+    private func between(_ a: (s: Double, time: Date), _ b: (s: Double, time: Date), at t: Date) -> Double {
+        let total = b.time.timeIntervalSince(a.time)
+        guard total > 0 else { return a.s }
+        return a.s + (b.s - a.s) * min(1, max(0, t.timeIntervalSince(a.time) / total))
+    }
+
+    /// Chooses the speed that reaches the next station on time; checked again every 20 s.
+    private func updateSegmentCruise(to end: Double) {
+        let arrival = nextStopIndex < stops.count ? stops[nextStopIndex].arrival : plan.timetable?.arrival
+        guard let arrival else { segmentCruise = nil; return }
+        guard clock - cruiseComputedAt >= 20 else { return }
+        // Close to the station the braking curve is in charge.
+        if segmentCruise != nil && end - s < 1500 { return }
+        cruiseComputedAt = clock
+        let left = arrival.timeIntervalSince(now())
+        let needed = cruise(from: s, to: end, startSpeed: v, seconds: left)
+        if segmentCap == nil {
+            // A late train may hurry, but not turn into a rocket.
+            let average = (end - s) / max(left, 60)
+            segmentCap = max(80 / 3.6, min(needed * 1.15, average * 1.7))
+        }
+        segmentCruise = min(needed, segmentCap ?? needed)
+    }
+
+    /// Lowest cruising speed (m/s) that covers the distance in the given time.
+    private func cruise(from a: Double, to b: Double, startSpeed: Double, seconds: Double) -> Double {
+        let slowest = 15 / 3.6, fastest = 300 / 3.6
+        guard seconds > 0 else { return fastest }
+        var lo = slowest, hi = fastest
+        if travelTime(from: a, to: b, startSpeed: startSpeed, cruise: lo) <= seconds { return lo }
+        if travelTime(from: a, to: b, startSpeed: startSpeed, cruise: hi) >= seconds { return hi }
+        for _ in 0..<18 {
+            let mid = (lo + hi) / 2
+            if travelTime(from: a, to: b, startSpeed: startSpeed, cruise: mid) > seconds { lo = mid } else { hi = mid }
+        }
+        return hi
+    }
+
+    /// Time from a to a full stop at b with this profile's acceleration, braking and curves.
+    func travelTime(from a: Double, to b: Double, startSpeed: Double, cruise: Double) -> Double {
+        guard b > a else { return 0 }
+        let step = max(profile.spacing, (b - a) / 3000)
+        let n = max(2, Int(((b - a) / step).rounded(.up)))
+        let d = (b - a) / Double(n)
+        var time = 0.0, speed = startSpeed
+        for i in 1...n {
+            let left = b - a - Double(i) * d
+            let limit = min(cruise, envelope.allowed(at: a + Double(i) * d), sqrt(2 * profile.deceleration * max(0, left)))
+            let next = min(limit, sqrt(speed * speed + 2 * profile.acceleration * d))
+            time += d / max(0.3, (speed + next) / 2)
+            speed = next
+        }
+        return time
     }
 }

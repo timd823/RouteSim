@@ -169,6 +169,31 @@ struct SpeedGauge: View {
     }
 }
 
+/// German speed limit sign; above 200 the one that ends all limits.
+struct LimitSign: View {
+    let kmh: Double
+    var size: CGFloat = 40
+
+    var body: some View {
+        ZStack {
+            Circle().fill(.white)
+            if kmh >= SpeedZone.unlimited {
+                Circle().strokeBorder(.black, lineWidth: size * 0.04)
+                Rectangle().fill(.black).frame(width: size * 0.09, height: size * 0.92).rotationEffect(.degrees(45))
+            } else {
+                Circle().strokeBorder(Color(red: 0.8, green: 0.05, blue: 0.1), lineWidth: size * 0.13)
+                Text("\(Int(kmh))")
+                    .font(.system(size: size * (kmh >= 100 ? 0.32 : 0.4), weight: .heavy, design: .rounded))
+                    .foregroundStyle(.black)
+            }
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kmh >= SpeedZone.unlimited ? "Kein Tempolimit" : "Tempolimit \(Int(kmh))")
+    }
+}
+
 /// Progress along the route with a dot for every stop.
 struct RouteProgress: View {
     let plan: RoutePlan
@@ -182,8 +207,8 @@ struct RouteProgress: View {
                 Capsule().fill(.primary.opacity(0.1)).frame(height: 6)
                 Capsule().fill(Theme.gradient(plan.mode.tint))
                     .frame(width: max(6, width * sample.distanceTravelled / total), height: 6)
-                if plan.stops.count <= 30 && sample.lap == 0 {
-                    ForEach(plan.stops) { stop in
+                if plan.stations.count <= 30 && sample.lap == 0 {
+                    ForEach(plan.stations) { stop in
                         Circle().fill(.background).frame(width: 9, height: 9)
                             .overlay(Circle().stroke(plan.mode.tint, lineWidth: 2))
                             .offset(x: min(width - 9, max(0, width * stop.distance / total - 4.5)))

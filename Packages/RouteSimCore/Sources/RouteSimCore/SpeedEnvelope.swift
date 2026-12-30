@@ -10,7 +10,8 @@ public struct SpeedEnvelope: Sendable {
     /// Speed allowed by curvature alone at path.points[i].
     public let curveLimit: [Double]
 
-    public init(path: Polyline, stops: [RouteStop], profile rawProfile: MotionProfile, stopAtEnd: Bool = true) {
+    public init(path: Polyline, stops: [RouteStop], profile rawProfile: MotionProfile, stopAtEnd: Bool = true,
+                zones: [SpeedZone] = []) {
         let profile = rawProfile.sanitized
         self.path = path
         let n = path.points.count
@@ -53,6 +54,13 @@ public struct SpeedEnvelope: Sendable {
 
         // 2. Hard zeros at stops (snapped to nearest point) and at the end.
         var lim = spread
+        if !zones.isEmpty {
+            var z = 0
+            for i in 0..<n {
+                while z + 1 < zones.count && zones[z + 1].start <= path.cumulative[i] { z += 1 }
+                lim[i] = min(lim[i], max(1.5, zones[z].kmh / 3.6))
+            }
+        }
         for stop in stops {
             let idx = Self.nearestIndex(in: path, to: stop.distance)
             lim[idx] = 0

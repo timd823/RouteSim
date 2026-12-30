@@ -22,6 +22,17 @@ struct AppSettings: Codable, Equatable {
     var endBehavior: EndBehavior = .stay
     var trainDwell: Double = 40
     var trainSearchRadius: Int = 700
+    /// Cars keep to the speed limits from OpenStreetMap.
+    var speedLimits = true
+    /// Cars wait at some traffic lights.
+    var trafficLights = true
+    /// Trains run at the times of the timetable.
+    var trainTimetable = true
+    /// Car and train drives in the Dynamic Island and on the lock screen.
+    var liveActivity = true
+    /// Open LocalDevVPN when it is off.
+    var autoVPN = true
+    var autoMountDDI = true
     var speeds: [String: Double] = [:]
 
     func speed(for mode: TravelMode) -> Double {
@@ -30,6 +41,35 @@ struct AppSettings: Codable, Equatable {
 
     mutating func setSpeed(_ kmh: Double, for mode: TravelMode) {
         speeds[mode.rawValue] = kmh
+    }
+
+    /// With speed limits the chosen speed is only the most a car goes, stored separately.
+    private static let maxSpeedKey = "driving.max"
+
+    func speed(for mode: TravelMode, limited: Bool) -> Double {
+        guard limited && mode == .driving else { return speed(for: mode) }
+        return speeds[Self.maxSpeedKey] ?? 130
+    }
+
+    mutating func setSpeed(_ kmh: Double, for mode: TravelMode, limited: Bool) {
+        speeds[limited && mode == .driving ? Self.maxSpeedKey : mode.rawValue] = kmh
+    }
+
+    func speed(for plan: RoutePlan) -> Double { speed(for: plan.mode, limited: plan.speedZones != nil) }
+
+    func profile(for plan: RoutePlan) -> MotionProfile {
+        var p = profile(for: plan.mode)
+        p.cruiseKmh = speed(for: plan)
+        return p.sanitized
+    }
+
+    /// The plan without the parts that are switched off.
+    func applied(to plan: RoutePlan) -> RoutePlan {
+        var p = plan
+        if !speedLimits { p.speedZones = nil }
+        if (!speedLimits || !trafficLights) && p.signalCount > 0 { p.stops = p.stations }
+        if !trainTimetable { p.timetable = nil }
+        return p
     }
 
     /// The motion profile for a mode with the user's choices applied.
@@ -75,6 +115,12 @@ struct AppSettings: Codable, Equatable {
         endBehavior = (try? c.decode(EndBehavior.self, forKey: .endBehavior)) ?? d.endBehavior
         trainDwell = (try? c.decode(Double.self, forKey: .trainDwell)) ?? d.trainDwell
         trainSearchRadius = (try? c.decode(Int.self, forKey: .trainSearchRadius)) ?? d.trainSearchRadius
+        speedLimits = (try? c.decode(Bool.self, forKey: .speedLimits)) ?? d.speedLimits
+        trafficLights = (try? c.decode(Bool.self, forKey: .trafficLights)) ?? d.trafficLights
+        trainTimetable = (try? c.decode(Bool.self, forKey: .trainTimetable)) ?? d.trainTimetable
+        liveActivity = (try? c.decode(Bool.self, forKey: .liveActivity)) ?? d.liveActivity
+        autoVPN = (try? c.decode(Bool.self, forKey: .autoVPN)) ?? d.autoVPN
+        autoMountDDI = (try? c.decode(Bool.self, forKey: .autoMountDDI)) ?? d.autoMountDDI
         speeds = (try? c.decode([String: Double].self, forKey: .speeds)) ?? d.speeds
     }
 }

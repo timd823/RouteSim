@@ -3,6 +3,7 @@ name: Build IPA
 on:
   push:
     branches: [main]
+    paths-ignore: [LATEST]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -107,20 +108,30 @@ jobs:
           name: RouteSim-unsigned-ipa
           path: RouteSim.ipa
 
-      - name: Publish "latest" release
+      # New builds do not replace "latest": that stays the version tested on a real iPhone.
+      # promote.yml turns the beta into "latest".
+      - name: Publish "beta" release
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG=latest
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
           VERSION=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' project.yml)
           BUILT=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Payload/RouteSim.app/Info.plist)
           [ -n "$VERSION" ] && [ "$VERSION" = "$BUILT" ]
-          NOTES="Unsignierte IPA, Version $VERSION, Build ${{ github.run_number }} ($(git rev-parse --short HEAD)). Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
-          if [ "$TAG" = latest ]; then
-            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-            gh release create latest RouteSim.ipa --latest --title "RouteSim $VERSION" --notes "$NOTES" --target "$GITHUB_SHA"
+          section() { awk -v h="## $1" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md; }
+          [ -n "$(section "$VERSION" | tr -d '[:space:]')" ] || { echo "CHANGELOG.md hat keinen Abschnitt $VERSION"; exit 1; }
+          {
+            echo "## Was ist neu in $VERSION"
+            section "$VERSION"
+            echo "## Als Nächstes"
+            section "Als Nächstes"
+            echo "---"
+            echo "Build ${{ github.run_number }} ($(git rev-parse --short HEAD)), unsignierte IPA. Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
+          } > notes.md
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            gh release create "$TAG" RouteSim.ipa --latest=false --title "RouteSim $TAG" --notes-file notes.md || gh release upload "$TAG" RouteSim.ipa --clobber
           else
-            gh release create "$TAG" RouteSim.ipa --title "RouteSim $TAG" --notes "$NOTES" || gh release upload "$TAG" RouteSim.ipa --clobber
+            gh release delete beta --yes --cleanup-tag 2>/dev/null || true
+            gh release create beta RouteSim.ipa --prerelease --title "RouteSim $VERSION (Beta)" --notes-file notes.md --target "$GITHUB_SHA"
           fi

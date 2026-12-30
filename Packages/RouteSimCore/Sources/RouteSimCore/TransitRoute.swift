@@ -39,6 +39,8 @@ public enum TransitRoute {
         let lat: Double
         let lon: Double
         let cancelled: Bool?
+        let arrival: String?
+        let departure: String?
         var coordinate: Coordinate { Coordinate(latitude: lat, longitude: lon) }
     }
     struct Shape: Decodable {
@@ -55,6 +57,12 @@ public enum TransitRoute {
         let intermediateStops: [Stop]?
         let legGeometry: Shape?
         let cancelled: Bool?
+        let startTime: String?
+        let endTime: String?
+    }
+
+    static func date(_ text: String?) -> Date? {
+        text.flatMap { ISO8601DateFormatter().date(from: $0) }
     }
 
     /// Google's encoded polyline format with a variable number of decimals.
@@ -109,7 +117,8 @@ public enum TransitRoute {
         public var coarse: [RailRoute.Candidate] = []
     }
 
-    public static func candidates(from json: Data) throws -> Result {
+    /// `byTime` keeps every departure instead of one per stopping pattern.
+    public static func candidates(from json: Data, byTime: Bool = false) throws -> Result {
         let response: Response
         do {
             response = try JSONDecoder().decode(Response.self, from: json)
@@ -137,7 +146,8 @@ public enum TransitRoute {
                 coarse = coarse || isCoarse(line, stops: halts.count)
                 if n > 0 {
                     // Change trains: stand still where the previous one arrived.
-                    stops.append(RouteStop(id: stops.count, name: "\(leg.from.name) (Umstieg)", coordinate: points.last ?? leg.from.coordinate, distance: travelled))
+                    stops.append(RouteStop(id: stops.count, name: "\(leg.from.name) (Umstieg)", coordinate: points.last ?? leg.from.coordinate, distance: travelled,
+                                           arrival: date(legs[n - 1].endTime), departure: date(leg.startTime)))
                     if let last = points.last, let first = line.points.first { travelled += Geo.distance(last, first) }
                 }
                 var minS = 0.0
@@ -145,7 +155,8 @@ public enum TransitRoute {
                     let p = line.project(halt.coordinate, from: minS)
                     guard p.offset < 1000 else { continue }
                     minS = p.s
-                    stops.append(RouteStop(id: stops.count, name: halt.name, coordinate: line.coordinate(at: p.s), distance: travelled + p.s))
+                    stops.append(RouteStop(id: stops.count, name: halt.name, coordinate: line.coordinate(at: p.s), distance: travelled + p.s,
+                                           arrival: date(halt.arrival), departure: date(halt.departure)))
                 }
                 points += line.points
                 travelled += line.length
@@ -156,6 +167,7 @@ public enum TransitRoute {
             }
             let path = Polyline(points)
             guard path.length > 100, let first = legs.first, let last = legs.last else { continue }
+            if byTime { key.append(first.startTime ?? "") }
 
             let lines = legs.map(lineName).joined(separator: " + ")
             let changes = legs.count - 1
@@ -164,8 +176,11 @@ public enum TransitRoute {
             let subtitle = "\(first.from.name) → \(last.to.name) · \(RailRoute.haltText(halts))"
                 + (changes > 0 ? " · \(changes) Umstieg\(changes > 1 ? "e" : "")" : "")
                 + " · \(String(format: "%.1f", path.length / 1000)) km" + (coarse ? " · Strecke vereinfacht" : "")
-            let plan = RoutePlan(name: "\(lines): \(first.from.name) → \(last.to.name)", mode: .train, path: path,
+            var plan = RoutePlan(name: "\(lines): \(first.from.name) → \(last.to.name)", mode: .train, path: path,
                                  stops: stops, startName: first.from.name, endName: last.to.name)
+            if let start = date(first.startTime), let end = date(last.endTime), start < end {
+                plan.timetable = Timetable(departure: start, arrival: end)
+            }
             options.append(Option(key: key.joined(separator: "|"), changes: changes,
                                   detail: Double(path.points.count) / path.length, coarse: coarse) { rank in
                 RailRoute.Candidate(id: Int64(-1 - rank), title: lines + operatorName, subtitle: subtitle,
@@ -184,7 +199,8 @@ public enum TransitRoute {
             }
         }
         // Fewest changes first, then as delivered (by departure).
-        let order = best.values.sorted { (options[$0].changes, $0) < (options[$1].changes, $1) }
+        let order = byTime ? best.values.sorted()
+            : best.values.sorted { (options[$0].changes, $0) < (options[$1].changes, $1) }
         var result = Result()
         for (rank, i) in order.enumerated() {
             let c = options[i].make(rank)
@@ -193,22 +209,22 @@ public enum TransitRoute {
         return result
     }
 
-    public static func search(from: Coordinate, to: Coordinate, session: URLSession = .shared) async throws -> Result {
+    public static func search(from: Coordinate, to: Coordinate, byTime: Bool = false, session: URLSession = .shared) async throws -> Result {
         var req = URLRequest(url: url(from: from, to: to), timeoutInterval: 30)
         req.setValue("RouteSim/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
             throw RailRoute.RailError.network("HTTP \(http.statusCode) vom Fahrplandienst")
         }
-        return try candidates(from: data)
+        return try candidates(from: data, byTime: byTime)
     }
 }
 
 /// Timetable first, OpenStreetMap lines as a fallback.
 public enum TrainSearch {
-    public static func search(from: Coordinate, to: Coordinate, radius: Int) async throws -> [RailRoute.Candidate] {
+    public static func search(from: Coordinate, to: Coordinate, radius: Int, byTime: Bool = false) async throws -> [RailRoute.Candidate] {
         try await search(radius: radius,
-                         timetable: { try await TransitRoute.search(from: from, to: to) },
+                         timetable: { try await TransitRoute.search(from: from, to: to, byTime: byTime) },
                          map: { try await RailRoute.search(from: from, to: to, radius: $0) })
     }
 

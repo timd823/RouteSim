@@ -28,6 +28,8 @@ enum PlanMode: String, CaseIterable, Identifiable {
         case .train: return .train
         }
     }
+
+    init(_ mode: TravelMode?) { self = mode.flatMap { PlanMode(rawValue: $0.rawValue) } ?? .fixed }
 }
 
 enum PickTarget: Equatable {
@@ -37,88 +39,202 @@ enum PickTarget: Equatable {
 /// UI state for choosing places and building a route.
 @MainActor
 final class PlannerModel: ObservableObject {
-    @Published var mode: PlanMode = .fixed
+    @Published private(set) var mode: PlanMode = .fixed
     @Published var picking: PickTarget = .none
     @Published var fixedPlace: Place?
-    @Published var start: Place?
-    @Published var destination: Place?
+    @Published private(set) var start: Place?
+    @Published private(set) var destination: Place?
     /// Extra points for "own route" (between start and destination).
-    @Published var waypoints: [Place] = []
-    @Published var followStreets = true
-    @Published var preview: RoutePlan?
-    @Published var trainOptions: [RailRoute.Candidate] = []
-    @Published var busy = false
+    @Published private(set) var waypoints: [Place] = []
+    @Published private(set) var followStreets = true
+    @Published private(set) var preview: RoutePlan?
+    @Published private(set) var trainOptions: [RailRoute.Candidate] = []
+    @Published private(set) var busy = false
+    /// Speed limits are still on their way; the route can start already.
+    @Published private(set) var loadingRoads = false
     @Published var message: String?
 
-    func place(_ c: Coordinate, named name: String? = nil) async {
-        let resolved: String
-        if let name { resolved = name } else { resolved = await RoutePlanner.reverseName(c) }
-        let p = Place(name: resolved, coordinate: c)
-        switch picking {
-        case .fixed, .none where mode == .fixed: fixedPlace = p
-        case .start: start = p
-        case .destination: destination = p
-        case .waypoint: waypoints.append(p)
-        case .none:
-            // Tap without explicit target: fill the next empty slot.
-            if start == nil { start = p } else { destination = p }
-        }
-        if picking != .waypoint { picking = .none }
-        preview = nil
-        trainOptions = []
+    private var lastTravel: PlanMode = .walking
+    private var work: Task<Void, Never>?
+    private var roads: Task<Void, Never>?
+
+    /// Everything that needs a new route when it changes.
+    struct Request: Equatable {
+        var mode: PlanMode
+        var points: [UUID]
+        var followStreets: Bool
+        var ready: Bool
+    }
+    var request: Request {
+        Request(mode: mode, points: ([start] + waypoints + [destination]).compactMap { $0?.id }, followStreets: followStreets,
+                ready: preview == nil && picking == .none && start != nil && destination != nil && mode != .fixed)
     }
 
-    func reset() {
-        preview = nil
-        trainOptions = []
-        waypoints = []
-        message = nil
+    // MARK: Changes
+
+    func select(_ new: PlanMode) {
+        guard new != mode else { return }
+        mode = new
+        if new != .fixed { lastTravel = new }
+        picking = .none
+        discard()
+    }
+
+    func set(_ place: Place, as target: PickTarget) {
+        switch target {
+        case .fixed: fixedPlace = place
+        case .start: start = place
+        case .destination: destination = place
+        case .waypoint: waypoints.append(place)
+        case .none:
+            // No explicit target: fill the next empty slot.
+            if mode == .fixed { fixedPlace = place } else if start == nil { start = place } else { destination = place }
+        }
+        if target != .waypoint { picking = .none }
+        discard()
+    }
+
+    func place(_ c: Coordinate) async {
+        let target = picking
+        if target != .waypoint { picking = .none }
+        set(Place(name: await RoutePlanner.reverseName(c), coordinate: c), as: target)
     }
 
     func swap() {
         (start, destination) = (destination, start)
         waypoints.reverse()
-        preview = nil
-        trainOptions = []
+        discard()
     }
 
-    func compute(settings: AppSettings) async {
-        guard let travel = mode.travel else { return }
-        guard let a = start, let b = destination else {
-            message = PlannerError.missingPoints.localizedDescription
+    func setFollowStreets(_ on: Bool) {
+        followStreets = on
+        discard()
+    }
+
+    func removeWaypoints() {
+        waypoints = []
+        discard()
+    }
+
+    func clear() {
+        start = nil
+        destination = nil
+        waypoints = []
+        fixedPlace = nil
+        picking = .none
+        discard()
+    }
+
+    /// Plans a drive from where the simulated location is right now.
+    func depart(from place: Place) {
+        if mode == .fixed { mode = lastTravel }
+        start = place
+        destination = nil
+        waypoints = []
+        picking = .none
+        discard()
+    }
+
+    func choose(_ plan: RoutePlan) { preview = plan }
+
+    /// Drops the calculated route, its places stay.
+    private func discard() {
+        work?.cancel()
+        roads?.cancel()
+        busy = false
+        loadingRoads = false
+        preview = nil
+        trainOptions = []
+        message = nil
+    }
+
+    // MARK: Saved trips
+
+    /// What is planned right now, ready for the history or the favourites.
+    var trip: SavedTrip? {
+        guard let travel = mode.travel else {
+            return fixedPlace.map { SavedTrip(name: $0.name, mode: nil, start: nil, destination: $0.saved) }
+        }
+        guard let start, let destination, let preview else { return nil }
+        let name = travel == .train ? preview.name : "\(start.name) → \(destination.name)"
+        return SavedTrip(name: name, mode: travel, start: start.saved, destination: destination.saved,
+                         waypoints: waypoints.map(\.saved), followStreets: followStreets, plan: preview)
+    }
+
+    func load(_ trip: SavedTrip, settings: AppSettings) {
+        mode = PlanMode(trip.mode)
+        picking = .none
+        discard()
+        if trip.mode == nil {
+            fixedPlace = Place(trip.destination)
             return
         }
+        start = trip.start.map { Place($0) }
+        destination = Place(trip.destination)
+        waypoints = trip.waypoints.map { Place($0) }
+        followStreets = trip.followStreets
+        // Yesterday's train is gone; look for the next one.
+        let outdated = settings.trainTimetable && (trip.plan?.timetable.map { $0.arrival < Date() } ?? false)
+        if !outdated { preview = trip.plan }
+    }
+
+    // MARK: Route
+
+    /// `roadsLoaded` gets the trip once speed limits are known, even if it already runs.
+    func compute(settings: AppSettings, roadsLoaded: @escaping (SavedTrip) -> Void) {
+        guard let travel = mode.travel, let a = start, let b = destination else { return }
+        discard()
         busy = true
-        message = nil
-        preview = nil
-        trainOptions = []
-        defer { busy = false }
-        do {
-            switch travel {
-            case .train:
-                let found = try await RoutePlanner.trainRoutes(from: a, to: b, radius: settings.trainSearchRadius)
-                trainOptions = Array(found.prefix(8))
-                preview = trainOptions.first?.plan
-                if found.count > 1 { message = "\(found.count) Zuglinien gefunden – wähle unten eine aus." }
-            default:
-                let points = [a] + waypoints + [b]
-                if followStreets {
-                    preview = try await RoutePlanner.streetRoute(mode: travel, waypoints: points)
-                } else {
-                    preview = RoutePlanner.manualRoute(mode: travel, waypoints: points, stopAtWaypoints: false)
+        let points = [a] + waypoints + [b], streets = followStreets
+        work = Task {
+            do {
+                switch travel {
+                case .train:
+                    let found = try await TrainSearch.search(from: a.coordinate, to: b.coordinate, radius: settings.trainSearchRadius,
+                                                             byTime: settings.trainTimetable)
+                    guard !Task.isCancelled else { return }
+                    trainOptions = Array(found.prefix(12))
+                    preview = trainOptions.first?.plan
+                default:
+                    let plan = streets
+                        ? try await RoutePlanner.streetRoute(mode: travel, waypoints: points)
+                        : RoutePlanner.manualRoute(mode: travel, waypoints: points, stopAtWaypoints: false)
+                    guard !Task.isCancelled else { return }
+                    preview = plan
+                    if let plan, travel == .driving, streets, settings.speedLimits { loadRoads(plan, roadsLoaded) }
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                message = error.localizedDescription
             }
-        } catch {
-            message = error.localizedDescription
+            busy = false
         }
     }
 
-    func importGPX(_ url: URL, mode travel: TravelMode) {
+    private func loadRoads(_ plan: RoutePlan, _ done: @escaping (SavedTrip) -> Void) {
+        loadingRoads = true
+        roads = Task {
+            // Traffic lights always come along; the settings decide at the start.
+            let full = try? await RoadData.add(to: plan, signals: true)
+            guard !Task.isCancelled else { return }
+            loadingRoads = false
+            guard preview == plan else { return }
+            if let full, full.speedZones != nil {
+                preview = full
+                if let trip { done(trip) }
+            } else {
+                message = "Tempolimits sind gerade nicht abrufbar. Es gilt dein eingestelltes Tempo."
+            }
+        }
+    }
+
+    func importGPX(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let parsed = try GPX.parse(try Data(contentsOf: url))
             let path = Polyline(parsed.points)
+            discard()
             guard path.points.count >= 2 else {
                 if let p = parsed.points.first {
                     mode = .fixed
@@ -135,13 +251,12 @@ final class PlannerModel: ObservableObject {
                     minS = pr.s
                 }
             }
-            if mode == .fixed { mode = PlanMode(rawValue: travel.rawValue) ?? .walking }
-            let plan = RoutePlan(name: parsed.name ?? "GPX-Route", mode: mode.travel ?? travel, path: path, stops: stops)
+            if mode == .fixed { mode = .walking }
+            waypoints = []
             start = Place(name: "GPX Start", coordinate: path.points.first!)
             destination = Place(name: "GPX Ziel", coordinate: path.points.last!)
-            preview = plan
-            trainOptions = []
-            message = "GPX geladen: \(String(format: "%.1f", path.length / 1000)) km, \(stops.count) Halte"
+            preview = RoutePlan(name: parsed.name ?? "GPX-Route", mode: mode.travel ?? .walking, path: path, stops: stops)
+            message = "GPX geladen: \(String(format: "%.1f", locale: .current, path.length / 1000)) km, \(stops.count) Halte"
         } catch {
             message = error.localizedDescription
         }

@@ -6,14 +6,27 @@ import UniformTypeIdentifiers
 struct MapScreen: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var engine: LocationEngine
+    @EnvironmentObject var trips: TripStore
     @StateObject private var planner = PlannerModel()
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var showSearch = false
+    @State private var showTrips = false
     @State private var showGPXImport = false
     @State private var followVehicle = true
     @State private var panelExpanded = true
     @State private var panelHeight: CGFloat = 0
+    @State private var launch: Launch?
+    /// Planning the next drive while the current location stays active.
+    @State private var planning = false
     @Namespace private var modeSelection
+
+    private var showsPlanner: Bool { !engine.isRunning || planning }
+
+    private struct Launch: Identifiable {
+        let id = UUID()
+        let mode: PlanMode
+        let destination: String
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -28,71 +41,155 @@ struct MapScreen: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
             .animation(.smooth(duration: 0.3), value: planner.picking)
+            if let launch {
+                LaunchAnimation(mode: launch.mode, destination: launch.destination) { self.launch = nil }
+                    .id(launch.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
-        .onChange(of: planner.mode) { _, _ in planner.reset() }
-        .sheet(isPresented: $showSearch) {
-            PlaceSearchSheet(near: engine.simulated ?? planner.start?.coordinate) { place in
-                Task { await planner.place(place.coordinate, named: place.name) }
+        .animation(.smooth(duration: 0.4), value: showsPlanner)
+        .onChange(of: engine.isRunning) { _, running in if !running { planning = false } }
+        .onChange(of: planner.request) { _, new in
+            if new.ready { compute() }
+        }
+        .sheet(isPresented: $showSearch, onDismiss: { if planner.picking != .none && !pickingOnMap { planner.picking = .none } }) {
+            PlaceSearchSheet(title: searchTitle, near: engine.simulated ?? planner.start?.coordinate, here: engine.simulated, saved: trips.places) { place in
+                planner.set(place, as: planner.picking)
                 camera = .region(MKCoordinateRegion(center: place.coordinate.cl, latitudinalMeters: 3000, longitudinalMeters: 3000))
+            } onMap: {
+                if planner.picking == .none { planner.picking = nextTarget }
+                pickingOnMap = true
+            }
+        }
+        .sheet(isPresented: $showTrips) {
+            TripsSheet { trip in
+                planner.load(trip, settings: model.settings)
+                panelExpanded = true
+                show(trip)
+            } onStart: { trip in
+                planner.load(trip, settings: model.settings)
+                show(trip)
+                start(trip)
             }
         }
         .fileImporter(isPresented: $showGPXImport, allowedContentTypes: [UTType(filenameExtension: "gpx") ?? .xml, .xml]) { result in
             if case .success(let url) = result {
-                planner.importGPX(url, mode: planner.mode.travel ?? .walking)
+                planner.importGPX(url)
                 if let p = planner.preview { focus(on: p) }
             }
         }
+        .onChange(of: planner.picking) { _, new in if new == .none { pickingOnMap = false } }
         .onChange(of: engine.simulated) { _, new in
-            guard followVehicle, engine.isRunning, let c = new else { return }
-            withAnimation(.linear(duration: 0.8)) {
-                camera = .camera(MapCamera(centerCoordinate: c.cl, distance: cameraDistance))
-            }
+            guard followVehicle, engine.isRunning, !planning, let c = new else { return }
+            withAnimation(.linear(duration: 0.8)) { camera = driveCamera(at: c) }
+        }
+        .sensoryFeedback(.success, trigger: engine.sample?.phase == .finished) { _, new in new }
+        .sensoryFeedback(.selection, trigger: planner.mode)
+    }
+
+    /// The target is chosen by a tap on the map, not in the search sheet.
+    @State private var pickingOnMap = false
+
+    private var nextTarget: PickTarget {
+        if planner.mode == .fixed { return .fixed }
+        return planner.start == nil ? .start : .destination
+    }
+
+    private var searchTitle: String {
+        switch planner.picking == .none ? nextTarget : planner.picking {
+        case .start: return "Start wählen"
+        case .destination: return "Ziel wählen"
+        case .waypoint: return "Zwischenpunkt wählen"
+        default: return "Ort wählen"
         }
     }
 
-    private var cameraDistance: Double {
-        switch engine.plan?.mode {
-        case .train: return 6000
-        case .driving: return 2500
-        case .cycling: return 1500
-        default: return 900
+    // MARK: Actions
+
+    private func compute() {
+        planner.compute(settings: model.settings) { model.roadsLoaded($0) }
+        Task {
+            // Show the whole route as soon as it is there.
+            for _ in 0..<400 where planner.preview == nil && planner.busy { try? await Task.sleep(for: .milliseconds(100)) }
+            if let p = planner.preview, showsPlanner { focus(on: p) }
         }
+    }
+
+    private func start(_ trip: SavedTrip) {
+        guard model.hasPairing else { return }
+        launch = Launch(mode: PlanMode(trip.mode), destination: trip.plan?.endName ?? trip.destination.name)
+        followVehicle = true
+        planning = false
+        if trip.mode == nil { model.startFixed(Place(trip.destination)) } else { model.startRoute(trip) }
+    }
+
+    private func continueFromHere() {
+        guard let c = engine.simulated ?? engine.sample?.coordinate else { return }
+        var name = "Mein Standort"
+        if let end = engine.plan?.endName { name = end }
+        else if let p = planner.fixedPlace, Geo.distance(p.coordinate, c) < 30 { name = p.name }
+        planner.depart(from: Place(name: name, coordinate: c))
+        panelExpanded = true
+        planning = true
+    }
+
+    private func show(_ trip: SavedTrip) {
+        if let plan = trip.plan { focus(on: plan) } else {
+            camera = .region(MKCoordinateRegion(center: trip.destination.coordinate.cl, latitudinalMeters: 3000, longitudinalMeters: 3000))
+        }
+    }
+
+    private func driveCamera(at c: Coordinate) -> MapCameraPosition {
+        let distance: Double
+        switch engine.plan?.mode {
+        case .train: distance = 6000
+        case .driving: distance = 2200
+        case .cycling: distance = 1500
+        default: distance = 900
+        }
+        return .camera(MapCamera(centerCoordinate: c.cl, distance: distance, pitch: engine.plan == nil ? 0 : 45))
     }
 
     // MARK: Map
 
-    private var displayedPlan: RoutePlan? { engine.plan ?? planner.preview }
+    private var displayedPlan: RoutePlan? { planning ? planner.preview : engine.plan ?? planner.preview }
 
     private var map: some View {
         MapReader { proxy in
             Map(position: $camera) {
                 UserAnnotation()
                 if let plan = displayedPlan {
-                    MapPolyline(coordinates: plan.path.points.map(\.cl))
+                    let line = plan.path.points.map(\.cl)
+                    MapPolyline(coordinates: line)
+                        .stroke(.white, style: StrokeStyle(lineWidth: 10, lineCap: .round, lineJoin: .round))
+                    MapPolyline(coordinates: line)
                         .stroke(plan.mode.tint, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                    ForEach(plan.stops) { stop in
+                    ForEach(plan.stations) { stop in
                         Annotation(stop.name, coordinate: stop.coordinate.cl) {
-                            Image(systemName: "tram.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.white, plan.mode.tint)
+                            Circle().fill(.white).frame(width: 14, height: 14)
+                                .overlay(Circle().stroke(plan.mode.tint, lineWidth: 4))
+                                .shadow(radius: 1)
                         }
                     }
                 }
                 ForEach(planner.waypoints) { w in
                     Marker(w.name, systemImage: "smallcircle.filled.circle", coordinate: w.coordinate.cl).tint(.gray)
                 }
-                if !engine.isRunning {
-                    if planner.mode == .fixed, let f = planner.fixedPlace {
-                        Marker(f.name, systemImage: "mappin", coordinate: f.coordinate.cl).tint(.red)
+                if showsPlanner {
+                    if planner.mode == .fixed {
+                        if let f = planner.fixedPlace { Marker(f.name, systemImage: "mappin", coordinate: f.coordinate.cl).tint(.red) }
                     } else {
-                        if let s = planner.start { Marker(s.name, systemImage: "flag", coordinate: s.coordinate.cl).tint(.green) }
+                        // The vehicle already marks a start "from here".
+                        if let s = planner.start, engine.simulated.map({ Geo.distance($0, s.coordinate) > 30 }) ?? true { Marker(s.name, systemImage: "flag", coordinate: s.coordinate.cl).tint(.green) }
                         if let d = planner.destination { Marker(d.name, systemImage: "flag.checkered", coordinate: d.coordinate.cl).tint(.red) }
                     }
+                } else if let plan = engine.plan, let end = plan.path.points.last {
+                    Marker(plan.endName ?? "Ziel", systemImage: "flag.checkered", coordinate: end.cl).tint(.red)
                 }
                 if let c = engine.simulated {
-                    Annotation("Simuliert", coordinate: c.cl) {
+                    Annotation("", coordinate: c.cl) {
                         VehicleMarker(mode: engine.plan?.mode, course: engine.sample?.course ?? 0,
-                                      confirmed: engine.isConfirmed)
+                                      moving: (engine.sample?.speed ?? 0) > 0, confirmed: engine.isConfirmed)
                     }
                 }
             }
@@ -105,12 +202,12 @@ struct MapScreen: View {
             .safeAreaPadding(.top, 62)
             .safeAreaPadding(.bottom, panelHeight + 10)
             .onTapGesture { point in
-                guard planner.picking != .none || (!engine.isRunning && planner.mode == .fixed),
+                guard planner.picking != .none || (showsPlanner && planner.mode == .fixed),
                       let c = proxy.convert(point, from: .local) else { return }
                 if planner.mode == .fixed && planner.picking == .none { planner.picking = .fixed }
                 Task { await planner.place(Coordinate(c)) }
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { _ in followVehicle = false })
+            .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { _ in if followVehicle { followVehicle = false } })
             .ignoresSafeArea(edges: .top)
         }
     }
@@ -120,41 +217,52 @@ struct MapScreen: View {
     private var topBar: some View {
         GlassGroup {
             HStack(spacing: 10) {
-                Button { showSearch = true } label: {
-                    Label("Ort oder Bahnhof suchen", systemImage: "magnifyingglass")
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .frame(height: 50)
-                        .contentShape(Capsule())
-                        .glass(in: Capsule(), interactive: true)
-                }
-                Button {
-                    followVehicle = true
-                    if let c = engine.simulated {
-                        camera = .camera(MapCamera(centerCoordinate: c.cl, distance: cameraDistance))
-                    } else {
-                        camera = .userLocation(fallback: .automatic)
+                if !showsPlanner {
+                    Spacer(minLength: 0)
+                } else {
+                    Button { showSearch = true } label: {
+                        Label("Ort suchen", systemImage: "magnifyingglass")
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                            .frame(height: 50)
+                            .contentShape(Capsule())
+                            .glass(in: Capsule(), interactive: true)
                     }
-                } label: {
-                    Image(systemName: followVehicle ? "location.fill" : "location")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 50, height: 50)
-                        .contentShape(Circle())
-                        .glass(in: Circle(), interactive: true)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    roundButton("star.fill", color: .yellow, label: "Favoriten und Verlauf") { showTrips = true }
+                        .transition(.scale.combined(with: .opacity))
                 }
-                .accessibilityLabel("Auf Standort zentrieren")
+                roundButton(followVehicle ? "location.fill" : "location", color: Theme.accent, label: "Auf Standort zentrieren") {
+                    followVehicle = true
+                    withAnimation(.smooth) {
+                        camera = engine.simulated.map(driveCamera) ?? .userLocation(fallback: .automatic)
+                    }
+                }
             }
             .buttonStyle(.plain)
         }
         .padding(.top, 4)
     }
 
+    private func roundButton(_ icon: String, color: Color, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(color)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 50, height: 50)
+                .contentShape(Circle())
+                .glass(in: Circle(), interactive: true)
+        }
+        .accessibilityLabel(label)
+    }
+
     private var pickBanner: some View {
         HStack {
             Image(systemName: "hand.tap.fill").foregroundStyle(Theme.accent)
+                .symbolEffect(.pulse, options: .repeating)
             Text(pickText).font(.subheadline.weight(.medium))
             Spacer()
             Button(planner.picking == .waypoint ? "Fertig" : "Abbrechen") { planner.picking = .none }
@@ -168,48 +276,71 @@ struct MapScreen: View {
 
     private var pickText: String {
         switch planner.picking {
-        case .fixed: return "Tippe auf die Karte für den Standort"
-        case .start: return "Tippe auf die Karte für den Start"
-        case .destination: return "Tippe auf die Karte für das Ziel"
-        case .waypoint: return "Tippe Zwischenpunkte auf die Karte"
+        case .fixed: return "Tippe auf den gewünschten Standort"
+        case .start: return "Tippe auf den Start"
+        case .destination: return "Tippe auf das Ziel"
+        case .waypoint: return "Tippe deine Zwischenpunkte an"
         case .none: return ""
         }
     }
 
     // MARK: Bottom
 
+    @ViewBuilder
     private var bottomPanel: some View {
-        GlassGroup {
-            VStack(spacing: 10) {
-                if engine.isRunning {
-                    LiveHUD(message: planner.message)
-                } else {
+        if !showsPlanner {
+            LiveHUD(onContinue: continueFromHere).transition(.move(edge: .bottom).combined(with: .opacity))
+        } else {
+            GlassGroup {
+                VStack(spacing: 10) {
+                    if planning { stayBanner }
                     modeBar
-                    VStack(spacing: 12) {
-                        Button {
-                            withAnimation(.smooth) { panelExpanded.toggle() }
-                        } label: {
-                            Capsule().fill(.secondary.opacity(0.5)).frame(width: 40, height: 5)
-                                .frame(maxWidth: .infinity)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(panelExpanded ? "Planung einklappen" : "Planung ausklappen")
-                        if panelExpanded {
-                            if planner.mode == .fixed { fixedSection } else { routeSection }
-                            if let msg = planner.message {
-                                Text(msg).font(.footnote).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, panelExpanded ? 16 : 10)
-                    .glassCard()
+                    planCard
                 }
             }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+    }
+
+    private var stayBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "location.fill").foregroundStyle(.green).symbolEffect(.pulse, options: .repeating)
+            Text("Dein Standort bleibt aktiv").font(.subheadline.weight(.medium))
+            Spacer(minLength: 4)
+            Button("Zurück") { planning = false }.font(.subheadline.weight(.semibold))
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .glass(in: Capsule())
+    }
+
+    private var planCard: some View {
+        VStack(spacing: 14) {
+            Button {
+                withAnimation(.smooth) { panelExpanded.toggle() }
+            } label: {
+                Capsule().fill(.secondary.opacity(0.4)).frame(width: 38, height: 5)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(panelExpanded ? "Planung einklappen" : "Planung ausklappen")
+            if panelExpanded {
+                if planner.mode == .fixed { fixedSection } else { routeSection }
+                if let msg = planner.message {
+                    Text(msg).font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !model.hasPairing { pairingHint }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, panelExpanded ? 16 : 10)
+        .glassCard()
+        .animation(.smooth(duration: 0.3), value: planner.preview?.name)
+        .animation(.smooth(duration: 0.3), value: planner.busy)
+        .animation(.smooth(duration: 0.3), value: planner.fixedPlace)
     }
 
     /// Fixed place or a way to travel; the selected one shows its name.
@@ -219,12 +350,13 @@ struct MapScreen: View {
                 let selected = planner.mode == m
                 Button {
                     withAnimation(.snappy) {
-                        planner.mode = m
+                        planner.select(m)
                         panelExpanded = true
                     }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: m.systemImage)
+                            .symbolEffect(.bounce, value: selected)
                         if selected { Text(m.title).lineLimit(1).fixedSize() }
                     }
                     .font(.subheadline.weight(.semibold))
@@ -249,177 +381,245 @@ struct MapScreen: View {
         .glass(in: Capsule())
     }
 
+    @ViewBuilder
     private var fixedSection: some View {
-        VStack(spacing: 14) {
+        if let place = planner.fixedPlace {
             HStack(spacing: 12) {
-                IconBadge(systemImage: "mappin", color: PlanMode.fixed.tint, size: 36)
-                Text(planner.fixedPlace?.name ?? "Tippe auf die Karte oder suche einen Ort")
-                    .lineLimit(2).font(.subheadline.weight(.medium))
+                IconBadge(systemImage: "mappin", color: PlanMode.fixed.tint, size: 40)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(place.name).font(.headline).lineLimit(2)
+                    Text(String(format: "%.4f, %.4f", place.coordinate.latitude, place.coordinate.longitude))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
+                favoriteButton
             }
-            Button {
-                if let p = planner.fixedPlace { engine.startFixed(p.coordinate) }
-            } label: {
-                Label("Standort setzen", systemImage: "location.fill").frame(maxWidth: .infinity)
+            startButton("Standort setzen", icon: "location.fill")
+        } else {
+            emptyHint("Wohin soll dein Standort?", "Karte antippen oder Ort suchen", icon: "mappin", color: PlanMode.fixed.tint)
+            quickPicks(fixed: true)
+        }
+    }
+
+    private func emptyHint(_ title: String, _ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 12) {
+            IconBadge(systemImage: icon, color: color, size: 40)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.headline)
+                Text(text).font(.subheadline).foregroundStyle(.secondary)
             }
-            .solidButton(tint: PlanMode.fixed.tint)
-            .disabled(planner.fixedPlace == nil || !model.hasPairing)
-            if !model.hasPairing { pairingHint }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Favourites first, then what was used last.
+    @ViewBuilder
+    private func quickPicks(fixed: Bool) -> some View {
+        let all = trips.library.favorites + trips.library.history.filter { !$0.favorite }
+        let list = all.filter { fixed ? $0.mode == nil : $0.mode == planner.mode.travel }.prefix(6)
+        if !list.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(list)) { trip in
+                        Button {
+                            planner.load(trip, settings: model.settings)
+                            show(trip)
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: trip.favorite ? "star.fill" : "clock.arrow.circlepath")
+                                    .foregroundStyle(trip.favorite ? Color.yellow : Color.secondary)
+                                Text(trip.name)
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: 220)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(.primary.opacity(0.07), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .scrollClipDisabled()
         }
     }
 
     private var pairingHint: some View {
         Label("Zuerst im Tab „Verbindung“ dieses iPhone koppeln.", systemImage: "exclamationmark.circle.fill")
             .font(.footnote).foregroundStyle(.orange)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder
+    private var favoriteButton: some View {
+        if let trip = planner.trip {
+            let on = trips.isFavorite(trip)
+            Button {
+                trips.change { $0.setFavorite(!on, trip) }
+            } label: {
+                Image(systemName: on ? "star.fill" : "star")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(on ? Color.yellow : Color.secondary)
+                    .contentTransition(.symbolEffect(.replace))
+                    .symbolEffect(.bounce, value: on)
+                    .frame(width: 46, height: 46)
+                    .background(.primary.opacity(0.07), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(on ? "Aus Favoriten entfernen" : "Zu Favoriten")
+        }
+    }
+
+    private func startButton(_ title: String, icon: String) -> some View {
+        Button {
+            if let trip = planner.trip { start(trip) }
+        } label: {
+            Label(title, systemImage: icon).font(.headline).frame(maxWidth: .infinity)
+        }
+        .solidButton(tint: planner.mode.tint)
+        .disabled(!model.hasPairing)
+    }
+
+    @ViewBuilder
     private var routeSection: some View {
-        VStack(spacing: 12) {
+        places
+        if planner.start == nil && planner.destination == nil { quickPicks(fixed: false) }
+
+        if planner.busy {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text(planner.mode == .train ? "Suche Züge…" : "Berechne Route…").font(.subheadline).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+        } else if let raw = planner.preview {
+            let plan = model.settings.applied(to: raw)
+            if planner.mode == .train && planner.trainOptions.count > 1 { trainPicker }
+            PlanSummary(plan: plan, profile: model.settings.profile(for: plan), loadingRoads: planner.loadingRoads)
+            if plan.timetable == nil { speedSlider(limited: plan.speedZones != nil) }
+            HStack(spacing: 10) {
+                startButton("Losfahren", icon: "play.fill")
+                favoriteButton
+            }
+        } else if planner.request.ready {
+            Button("Noch einmal versuchen", systemImage: "arrow.clockwise") { compute() }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
+        }
+    }
+
+    /// Start and destination, swap and more.
+    private var places: some View {
+        HStack(spacing: 6) {
             VStack(spacing: 0) {
                 placeRow(icon: "flag.fill", color: .green, place: planner.start, placeholder: "Start wählen", target: .start)
+                if !planner.waypoints.isEmpty {
+                    Divider().padding(.leading, 54)
+                    HStack(spacing: 12) {
+                        IconBadge(systemImage: "smallcircle.filled.circle", color: .gray, size: 28)
+                        Text(planner.waypoints.count == 1 ? "1 Zwischenpunkt" : "\(planner.waypoints.count) Zwischenpunkte")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("Entfernen", systemImage: "xmark.circle.fill") { planner.removeWaypoints() }
+                            .labelStyle(.iconOnly).foregroundStyle(.secondary).buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                }
                 Divider().padding(.leading, 54)
                 placeRow(icon: "flag.checkered", color: .red, place: planner.destination, placeholder: "Ziel wählen", target: .destination)
             }
-            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-            if planner.mode != .train {
-                HStack {
-                    Toggle("Straßen folgen", isOn: $planner.followStreets).font(.subheadline)
-                    Button {
-                        planner.picking = .waypoint
-                    } label: { Label("Zwischenpunkt", systemImage: "plus") }
-                        .font(.subheadline)
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
+            VStack(spacing: 0) {
+                Button { withAnimation(.snappy) { planner.swap() } } label: {
+                    Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 46)
                 }
-                if !planner.waypoints.isEmpty {
-                    HStack {
-                        Text("\(planner.waypoints.count) Zwischenpunkte").font(.footnote)
-                        Spacer()
-                        Button("Entfernen") { planner.waypoints = []; planner.preview = nil }.font(.footnote)
-                    }
-                }
+                .disabled(planner.start == nil && planner.destination == nil)
+                .accessibilityLabel("Start und Ziel tauschen")
+                moreMenu
             }
-
-            speedSlider
-
-            if planner.mode == .train && planner.trainOptions.count > 1 {
-                trainPicker
-            }
-
-            HStack {
-                Button {
-                    Task {
-                        await planner.compute(settings: model.settings)
-                        if let p = planner.preview { focus(on: p) }
-                    }
-                } label: {
-                    if planner.busy { ProgressView().frame(maxWidth: .infinity) }
-                    else { Label(planner.mode == .train ? "Züge suchen" : "Route berechnen", systemImage: "point.topleft.down.to.point.bottomright.curvepath").frame(maxWidth: .infinity) }
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(planner.mode.tint)
-                .disabled(planner.busy || planner.start == nil || planner.destination == nil)
-
-                Menu {
-                    Button { showGPXImport = true } label: { Label("GPX importieren", systemImage: "square.and.arrow.down") }
-                    Button { planner.swap() } label: { Label("Start/Ziel tauschen", systemImage: "arrow.up.arrow.down") }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 46, height: 46)
-                        .background(.primary.opacity(0.08), in: Circle())
-                }
-                .accessibilityLabel("Weitere Aktionen")
-            }
-
-            if let plan = planner.preview {
-                PlanSummary(plan: plan, profile: model.settings.profile(for: plan.mode))
-                Button {
-                    engine.startRoute(plan, cruiseKmh: model.settings.speed(for: plan.mode))
-                    followVehicle = true
-                } label: {
-                    Label("Losfahren", systemImage: "play.fill").frame(maxWidth: .infinity)
-                }
-                .solidButton(tint: plan.mode.tint)
-                .disabled(!model.hasPairing)
-                if !model.hasPairing { pairingHint }
-            }
+            .font(.body.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
         }
+        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if planner.mode != .train {
+                Toggle("Straßen folgen", systemImage: "road.lanes", isOn: Binding(get: { planner.followStreets }, set: { planner.setFollowStreets($0) }))
+                Button("Zwischenpunkte setzen", systemImage: "plus.circle") {
+                    pickingOnMap = true
+                    planner.picking = .waypoint
+                }
+            }
+            Button("GPX importieren", systemImage: "square.and.arrow.down") { showGPXImport = true }
+            Button("Zurücksetzen", systemImage: "arrow.counterclockwise", role: .destructive) { planner.clear() }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 44, height: 46).contentShape(Rectangle())
+        }
+        .accessibilityLabel("Weitere Aktionen")
     }
 
     private func placeRow(icon: String, color: Color, place: Place?, placeholder: String, target: PickTarget) -> some View {
-        HStack(spacing: 12) {
-            IconBadge(systemImage: icon, color: color, size: 28)
-            Text(place?.name ?? placeholder)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(place == nil ? Color.secondary : Color.primary)
-                .lineLimit(1)
-            Spacer()
-            Button { planner.picking = target } label: { Image(systemName: "hand.tap") }
-                .accessibilityLabel("Auf der Karte wählen")
-            Button {
-                planner.picking = target
-                showSearch = true
-            } label: { Image(systemName: "magnifyingglass") }
-                .accessibilityLabel("Suchen")
-            if target == .start, let c = engine.simulated ?? engine.reported.map({ Coordinate($0.coordinate) }) {
-                Button {
-                    planner.start = Place(name: "Aktueller Ort", coordinate: c)
-                    planner.preview = nil
-                } label: { Image(systemName: "location") }
-                    .accessibilityLabel("Aktuellen Ort nehmen")
+        Button {
+            planner.picking = target
+            showSearch = true
+        } label: {
+            HStack(spacing: 12) {
+                IconBadge(systemImage: icon, color: color, size: 28)
+                Text(place?.name ?? placeholder)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(place == nil ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
             }
+            .padding(.leading, 14)
+            .frame(height: 46)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 14)
-        .frame(height: 48)
+        .buttonStyle(.plain)
     }
 
-    private var speedSlider: some View {
+    private func speedSlider(limited: Bool) -> some View {
         let mode = planner.mode.travel ?? .walking
         let binding = Binding<Double>(
-            get: { model.settings.speed(for: mode) },
-            set: { model.settings.setSpeed($0.rounded(), for: mode) }
+            get: { model.settings.speed(for: mode, limited: limited) },
+            set: { model.settings.setSpeed($0.rounded(), for: mode, limited: limited) }
         )
         return VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text("Geschwindigkeit").font(.subheadline)
+                Text(limited ? "Höchstens" : "Geschwindigkeit").font(.subheadline)
                 Spacer()
                 Text("\(Int(binding.wrappedValue)) km/h")
                     .font(.system(.headline, design: .rounded).monospacedDigit())
                     .foregroundStyle(mode.tint)
+                    .contentTransition(.numericText(value: binding.wrappedValue))
             }
             Slider(value: binding, in: mode.speedRangeKmh, step: 1).tint(mode.tint)
+                .accessibilityLabel(limited ? "Höchsttempo" : "Geschwindigkeit")
         }
     }
 
     private var trainPicker: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Zuglinie").font(.subheadline.bold())
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(planner.trainOptions) { c in
-                        Button {
-                            planner.preview = c.plan
-                            focus(on: c.plan)
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(c.title).font(.subheadline.bold())
-                                Text(c.subtitle).font(.caption2).lineLimit(2)
-                            }
-                            .frame(width: 190, alignment: .leading)
-                            .padding(12)
-                            .background(planner.preview == c.plan ? Color.purple.opacity(0.25) : Color.primary.opacity(0.06),
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(planner.trainOptions) { c in
+                    let selected = planner.preview == c.plan
+                    Button {
+                        withAnimation(.snappy) { planner.choose(c.plan) }
+                        focus(on: c.plan)
+                    } label: {
+                        TrainOption(candidate: c, byTime: model.settings.trainTimetable)
+                            .background(selected ? TravelMode.train.tint.opacity(0.22) : Color.primary.opacity(0.06),
                                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(TravelMode.train.tint, lineWidth: selected ? 2 : 0))
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }
+        .scrollClipDisabled()
     }
 
     private func focus(on plan: RoutePlan) {
@@ -431,21 +631,57 @@ struct MapScreen: View {
             minLon = min(minLon, p.longitude); maxLon = max(maxLon, p.longitude)
         }
         let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2)
-        let span = MKCoordinateSpan(latitudeDelta: max(0.005, (maxLat - minLat) * 1.5), longitudeDelta: max(0.005, (maxLon - minLon) * 1.5))
+        let span = MKCoordinateSpan(latitudeDelta: max(0.005, (maxLat - minLat) * 1.9), longitudeDelta: max(0.005, (maxLon - minLon) * 1.5))
         followVehicle = false
-        withAnimation { camera = .region(MKCoordinateRegion(center: center, span: span)) }
+        withAnimation(.smooth) { camera = .region(MKCoordinateRegion(center: center, span: span)) }
+    }
+}
+
+/// One connection in the train picker.
+private struct TrainOption: View {
+    let candidate: RailRoute.Candidate
+    let byTime: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if byTime, let t = candidate.plan.timetable {
+                HStack(spacing: 5) {
+                    Text(t.departure, style: .time)
+                    Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary)
+                    Text(t.arrival, style: .time)
+                }
+                .font(.headline.monospacedDigit())
+                Text(candidate.title).font(.caption.weight(.medium)).lineLimit(1)
+                Text(stopsText).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            } else {
+                Text(candidate.title).font(.subheadline.bold()).lineLimit(1)
+                Text(candidate.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .frame(width: byTime && candidate.plan.timetable != nil ? 156 : 190, alignment: .leading)
+        .padding(12)
+    }
+
+    private var stopsText: String {
+        let n = candidate.plan.stations.count
+        return n == 0 ? "ohne Halt" : n == 1 ? "1 Zwischenhalt" : "\(n) Zwischenhalte"
     }
 }
 
 struct VehicleMarker: View {
     let mode: TravelMode?
     let course: Double
+    let moving: Bool
     let confirmed: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let color = confirmed ? (mode?.tint ?? Theme.accent) : .orange
         ZStack {
             Circle().fill(color.opacity(0.22)).frame(width: 60, height: 60)
+                .phaseAnimator(moving && !reduceMotion ? [0.75, 1.15] : [1]) { view, scale in
+                    view.scaleEffect(scale)
+                } animation: { _ in .easeInOut(duration: 1.1) }
             Circle().fill(Theme.gradient(color)).frame(width: 36, height: 36)
                 .overlay(Circle().stroke(.white, lineWidth: 3))
                 .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
@@ -454,37 +690,61 @@ struct VehicleMarker: View {
                 .foregroundStyle(.white)
                 .rotationEffect(.degrees(mode == nil ? 0 : course))
         }
+        .animation(.smooth, value: confirmed)
     }
 }
 
 struct PlanSummary: View {
     let plan: RoutePlan
     let profile: MotionProfile
+    var loadingRoads = false
     @State private var duration: Double?
 
     var body: some View {
-        HStack(spacing: 14) {
-            Label(String(format: "%.1f km", locale: .current, plan.length / 1000), systemImage: "ruler")
-            if plan.mode == .train { Label(plan.stops.count == 1 ? "1 Halt" : "\(plan.stops.count) Halte", systemImage: "tram") }
-            if let d = duration { Label(formatDuration(d), systemImage: "clock") }
-            Spacer()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 14) {
+                Label(kilometres(plan.length), systemImage: "ruler")
+                if plan.mode == .train { Label(plan.stations.count == 1 ? "1 Halt" : "\(plan.stations.count) Halte", systemImage: "tram") }
+                if let d = plan.timetable.map({ $0.arrival.timeIntervalSince($0.departure) }) ?? duration {
+                    Label(formatDuration(d), systemImage: "clock")
+                }
+                Spacer(minLength: 0)
+            }
+            if loadingRoads {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Tempolimits werden geladen…")
+                }
+            } else if plan.speedZones != nil {
+                Label(plan.signalCount == 0 ? "Echte Tempolimits" : "Echte Tempolimits · \(plan.signalCount) \(plan.signalCount == 1 ? "rote Ampel" : "rote Ampeln")",
+                      systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if let t = plan.timetable, t.arrival > Date() {
+                Label(t.departure > Date() ? "Fährt nach Fahrplan ab \(clockTime(t.departure))" : "Zug ist schon unterwegs, du steigst mittendrin ein",
+                      systemImage: "calendar.badge.clock").foregroundStyle(plan.mode.tint)
+            }
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(.secondary)
-        .task(id: "\(plan.name)\(plan.length)\(profile.cruiseKmh)") {
+        .task(id: "\(plan.name)\(plan.length)\(profile.cruiseKmh)\(plan.stops.count)\(plan.speedZones?.count ?? 0)") {
+            guard plan.timetable == nil else { return }
             let p = plan, prof = profile
-            let d = await Task.detached(priority: .utility) {
-                MotionSimulator.simulate(plan: p, profile: prof, dt: 2).last?.t
-            }.value
-            duration = d
+            try? await Task.sleep(for: .milliseconds(200)) // while the slider moves
+            guard !Task.isCancelled else { return }
+            let d = await Task.detached(priority: .utility) { TravelTimes(plan: p, profile: prof).total }.value
+            if !Task.isCancelled { duration = d }
         }
     }
+}
+
+/// "06:33", as in a timetable.
+func clockTime(_ date: Date) -> String {
+    date.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
 }
 
 func formatDuration(_ s: Double) -> String {
     let total = Int(s.rounded())
     let h = total / 3600, m = (total % 3600) / 60, sec = total % 60
     if h > 0 { return "\(h) h \(m) min" }
-    if m > 0 { return "\(m) min \(sec) s" }
+    if m > 0 { return m < 10 ? "\(m) min \(sec) s" : "\(m) min" }
     return "\(sec) s"
 }

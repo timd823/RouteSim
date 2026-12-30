@@ -4,7 +4,6 @@ import WidgetKit
 
 /// Shows the pairing code in the Dynamic Island and on the lock screen while the user is
 /// in the iOS settings.
-@main
 struct PairingWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PairingActivityAttributes.self) { context in

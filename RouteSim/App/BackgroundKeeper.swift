@@ -33,6 +33,8 @@ final class BackgroundKeeper: NSObject, CLLocationManagerDelegate {
                                                name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
     }
 
+    var permissionPending: Bool { manager.authorizationStatus == .notDetermined }
+
     func requestPermission() {
         switch manager.authorizationStatus {
         case .notDetermined: manager.requestAlwaysAuthorization()

@@ -1,0 +1,33 @@
+name: Beta zu Latest machen
+
+# Publishes the tested beta IPA unchanged as "latest". Runs by hand, or when the version in the
+# file LATEST changes on main. Nothing happens unless the beta is exactly that version.
+on:
+  push:
+    branches: [main]
+    paths: [LATEST]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          TITLE=$(gh release view beta --json name --jq .name)
+          VERSION=$(echo "$TITLE" | sed -n 's/^RouteSim \(.*\) (Beta)$/\1/p')
+          [ -n "$VERSION" ]
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$VERSION" != "$(tr -d '[:space:]' < LATEST)" ]; then
+            echo "Die Beta ist $VERSION, nicht $(cat LATEST)"; exit 1
+          fi
+          gh release download beta --pattern RouteSim.ipa
+          COMMIT=$(gh api "repos/$GH_REPO/git/ref/tags/beta" --jq .object.sha)
+          gh release view beta --json body --jq .body > notes.md
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest RouteSim.ipa --latest --title "RouteSim $VERSION" --notes-file notes.md --target "$COMMIT"

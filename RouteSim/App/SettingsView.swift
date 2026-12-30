@@ -20,43 +20,70 @@ struct SettingsView: View {
     @ViewBuilder
     private var sections: some View {
         Section {
-            LabeledContent("Gilt für", value: "Alle Apps")
+            Toggle(isOn: $model.settings.speedLimits) { Label("Echte Tempolimits", systemImage: "gauge.with.dots.needle.50percent") }
+            Toggle(isOn: $model.settings.trafficLights) { Label("Rote Ampeln", systemImage: "light.beacon.max") }
+                .disabled(!model.settings.speedLimits)
         } header: {
-            Text("Welche Apps den Standort sehen")
+            Text("Auto")
         } footer: {
-            Text("iOS bietet für die Standortsimulation nur einen gerätweiten Standort. Jede App (Karten, Snapchat usw.) sieht deshalb denselben simulierten Ort. Eine Auswahl einzelner Apps ist ohne Jailbreak technisch nicht möglich. Wenn du in einer App deinen echten Standort brauchst, tippe auf Stopp.")
+            Text("Das Auto hält sich an 30, 50, Landstraße und Autobahn aus OpenStreetMap. Der Regler auf der Karte ist dann dein Höchsttempo.")
         }
 
         Section {
-            Picker("Am Routenende", selection: $model.settings.endBehavior) {
-                ForEach(EndBehavior.allCases) { Text($0.title).tag($0) }
+            Toggle(isOn: $model.settings.trainTimetable) { Label("Nach Fahrplanzeit fahren", systemImage: "calendar.badge.clock") }
+            if !model.settings.trainTimetable {
+                Stepper("Halt am Bahnhof: \(Int(model.settings.trainDwell)) s", value: $model.settings.trainDwell, in: 5...300, step: 5)
             }
-            VStack(alignment: .leading) {
-                Text("Kurven: \(curveLabel)")
-                Slider(value: $model.settings.curveFactor, in: 0.5...1.6, step: 0.1)
-            }
-            Toggle("Tempo an Apps melden (km/h)", isOn: $model.settings.sendSpeed)
-            Toggle("Natürliche Tempo-Schwankung", isOn: $model.settings.naturalSpeedVariation)
-            Stepper("Halt am Bahnhof: \(Int(model.settings.trainDwell)) s", value: $model.settings.trainDwell, in: 5...300, step: 5)
             Stepper("Suchradius Bahnhof: \(model.settings.trainSearchRadius) m", value: $model.settings.trainSearchRadius, in: 200...2000, step: 100)
         } header: {
-            Text("Fahrverhalten")
+            Text("Zug")
         } footer: {
-            Text("In Kurven wird automatisch gebremst, an jeder Station hält der Zug bis 0 km/h und beschleunigt danach wieder. „Tempo an Apps melden“ braucht iOS 27; dann zeigen Navigations- und Tacho-Apps km/h an. Falls dein iPhone das nicht annimmt, läuft der Standort ohne Tempo weiter.")
+            Text("An: Der Zug fährt zur echten Uhrzeit ab und hält so lange wie im Fahrplan. Aus: Er fährt sofort los, mit deinem Tempo.")
         }
 
         Section {
-            Stepper(String(format: "Update während der Fahrt: %.1f s", model.settings.updateInterval),
-                    value: $model.settings.updateInterval, in: 0.5...5, step: 0.5)
-            Stepper(String(format: "Auffrischen fester Standort: %.0f s", model.settings.keepAliveInterval),
-                    value: $model.settings.keepAliveInterval, in: 1...30, step: 1)
-            Toggle("Im Hintergrund wach halten (stilles Audio)", isOn: $model.settings.backgroundAudio)
-            Toggle("Nach App-Neustart automatisch fortsetzen", isOn: $model.settings.autoResume)
-            Toggle("Mitteilung bei Verbindungsverlust", isOn: $model.settings.notifyOnConnectionLoss)
+            Toggle(isOn: $model.settings.liveActivity) { Label("Dynamic Island & Sperrbildschirm", systemImage: "platter.filled.top.iphone") }
+            Toggle(isOn: $model.settings.sendSpeed) { Label("Tempo an Apps melden (km/h)", systemImage: "speedometer") }
+            Toggle(isOn: $model.settings.naturalSpeedVariation) { Label("Natürliche Schwankung", systemImage: "waveform.path") }
+            Picker(selection: $model.settings.endBehavior) {
+                ForEach(EndBehavior.allCases) { Text($0.title).tag($0) }
+            } label: { Label("Nach Ankunft", systemImage: "flag.checkered") }
+            VStack(alignment: .leading) {
+                Label("Kurven: \(curveLabel)", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                Slider(value: $model.settings.curveFactor, in: 0.5...1.6, step: 0.1)
+                    .accessibilityLabel("Kurventempo")
+            }
         } header: {
-            Text("Stabilität")
+            Text("Fahrt")
         } footer: {
-            Text("RouteSim beendet die Simulation nie von selbst. Bricht die Verbindung ab, wird endlos neu verbunden, bis du auf Stopp tippst. Wird die App von iOS beendet oder weggewischt, setzt sie die letzte Sitzung beim nächsten Öffnen fort.")
+            Text("Dynamic Island und Sperrbildschirm zeigen nur Auto- und Zugfahrten. „Tempo an Apps melden“ braucht iOS 27.")
+        }
+
+        Section {
+            Toggle(isOn: $model.settings.autoVPN) { Label("LocalDevVPN automatisch einschalten", systemImage: "network") }
+            Toggle(isOn: $model.settings.autoMountDDI) { Label("Disk Image automatisch mounten", systemImage: "externaldrive.badge.checkmark") }
+            Toggle(isOn: $model.settings.autoResume) { Label("Nach App-Neustart fortsetzen", systemImage: "arrow.clockwise") }
+            Toggle(isOn: $model.settings.notifyOnConnectionLoss) { Label("Mitteilung bei Verbindungsverlust", systemImage: "bell") }
+        } header: {
+            Text("Automatik")
+        } footer: {
+            Text("Die Simulation endet nie von selbst, nur wenn du auf Stopp tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu.")
+        }
+
+        Section {
+            DisclosureGroup("Erweitert") {
+                Toggle("Im Hintergrund wach halten (stilles Audio)", isOn: $model.settings.backgroundAudio)
+                Stepper(String(format: "Update während der Fahrt: %.1f s", locale: .current, model.settings.updateInterval),
+                        value: $model.settings.updateInterval, in: 0.5...5, step: 0.5)
+                Stepper(String(format: "Auffrischen fester Standort: %.0f s", model.settings.keepAliveInterval),
+                        value: $model.settings.keepAliveInterval, in: 1...30, step: 1)
+            }
+        }
+
+        Section {
+            LabeledContent("Gilt für", value: "Alle Apps")
+        } footer: {
+            Text("iOS kennt nur einen Standort für das ganze iPhone. Einzelne Apps auszuwählen ist ohne Jailbreak nicht möglich.")
         }
 
         Section("Export") {
@@ -74,7 +101,7 @@ struct SettingsView: View {
 
         Section("Info") {
             LabeledContent("Version", value: version)
-            Text("Fahrpläne: Transitous (transitous.org) mit Daten der Verkehrsunternehmen. Zugstrecken: © OpenStreetMap-Mitwirkende (ODbL). Geräteverbindung: idevice (MIT).")
+            Text("Fahrpläne: Transitous (transitous.org) mit Daten der Verkehrsunternehmen. Zugstrecken und Tempolimits: © OpenStreetMap-Mitwirkende (ODbL). Geräteverbindung: idevice (MIT).")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -93,7 +120,7 @@ struct SettingsView: View {
     }
 
     private func exportGPX(_ plan: RoutePlan) -> URL? {
-        let xml = GPX.export(plan: plan, profile: model.settings.profile(for: plan.mode))
+        let xml = GPX.export(plan: plan, profile: model.settings.profile(for: plan))
         let safe = plan.name.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: "-")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe.isEmpty ? "route" : safe).gpx")
         do {

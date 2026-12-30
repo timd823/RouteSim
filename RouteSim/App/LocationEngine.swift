@@ -43,8 +43,16 @@ final class LocationEngine: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var log: [String] = []
     @Published private(set) var plan: RoutePlan?
+    /// What is being set up on the iPhone right now, e.g. the developer disk image.
+    @Published private(set) var setup: String?
+    /// Expected arrival at the destination and the next station.
+    @Published private(set) var arrival: Date?
+    @Published private(set) var nextArrival: Date?
     @Published var braking = false {
-        didSet { simulator?.userBrake = braking }
+        didSet {
+            simulator?.userBrake = braking
+            updateLiveActivity()
+        }
     }
 
     var isRunning: Bool { activity != .idle }
@@ -84,6 +92,12 @@ final class LocationEngine: ObservableObject {
     /// This run goes on without speed because the iPhone did not accept or apply it.
     private var motionOff = false
     private var unconfirmedSince: Date?
+    private let live = DriveLiveActivity()
+    private var times: TravelTimes?
+    /// The way `times` belongs to.
+    private var timesPlan: Polyline?
+    private var timesTask: Task<Void, Never>?
+    private var mounting = false
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -112,9 +126,14 @@ final class LocationEngine: ObservableObject {
         if let sim = simulator, let mode = plan?.mode {
             var p = new.profile(for: mode)
             p.cruiseKmh = sim.profile.cruiseKmh
-            sim.update(profile: p)
+            if p != sim.profile {
+                sim.update(profile: p)
+                recomputeTimes()
+            }
             sim.endBehavior = new.endBehavior
+            if !new.trainTimetable { sim.leaveTimetable() }
         }
+        startLiveActivityIfNeeded()
     }
 
     func append(_ line: String) {
@@ -134,17 +153,22 @@ final class LocationEngine: ObservableObject {
         braking = false
         fixed = c
         activity = .fixed(c)
+        live.end()
+        recomputeTimes()
         SimulationIntent(kind: .fixed, fixed: c, plan: nil).save()
         append(String(format: "Fester Standort %.5f, %.5f", c.latitude, c.longitude))
         ensureLoop()
     }
 
-    func startRoute(_ newPlan: RoutePlan, cruiseKmh: Double, progress: Double = 0) {
+    func startRoute(_ rawPlan: RoutePlan, progress: Double = 0) {
+        var newPlan = settings.applied(to: rawPlan)
         guard newPlan.path.points.count >= 2 else { return }
-        var profile = settings.profile(for: newPlan.mode)
-        profile.cruiseKmh = cruiseKmh
-        let sim = MotionSimulator(plan: newPlan, profile: profile, endBehavior: settings.endBehavior)
-        if progress > 0 { sim.seek(fraction: progress) }
+        // A train from the history that has long arrived: same journey, starting now.
+        if progress == 0, let t = newPlan.timetable, t.arrival < Date() { newPlan = newPlan.departing(at: Date()) }
+        let sim = MotionSimulator(plan: newPlan, profile: settings.profile(for: newPlan),
+                                  endBehavior: settings.endBehavior, followTimetable: settings.trainTimetable)
+        // On the timetable the clock says where the train is.
+        if progress > 0 && !sim.followsTimetable { sim.seek(fraction: progress) }
         braking = false
         simulator = sim
         plan = newPlan
@@ -154,8 +178,27 @@ final class LocationEngine: ObservableObject {
         activity = .route(newPlan.name)
         lastStep = Date()
         SimulationIntent(kind: .route, fixed: nil, plan: newPlan, progress: progress).save()
-        append("Route gestartet: \(newPlan.name) (\(String(format: "%.1f", newPlan.length / 1000)) km, \(newPlan.stops.count) Halte)")
+        append("Route gestartet: \(newPlan.name) (\(String(format: "%.1f", newPlan.length / 1000)) km, \(newPlan.stations.count) Halte, \(newPlan.signalCount) Ampeln\(sim.followsTimetable ? ", nach Fahrplan" : ""))")
+        live.end()
+        recomputeTimes()
+        startLiveActivityIfNeeded()
         ensureLoop()
+    }
+
+    /// Speed limits that finished loading after the start.
+    func adopt(_ rawPlan: RoutePlan) {
+        let new = settings.applied(to: rawPlan)
+        guard let sim = simulator, plan?.path == new.path, sim.adopt(new) else { return }
+        plan = new
+        sim.update(profile: settings.profile(for: new))
+        append("Tempolimits übernommen (\(new.speedZones?.count ?? 0) Abschnitte, \(new.signalCount) Ampeln)")
+        recomputeTimes()
+    }
+
+    /// Does not wait for the departure: the whole timetable moves, the train stays as fast as the real one.
+    func departNow() {
+        guard let plan, simulator?.followsTimetable == true else { return }
+        startRoute(plan.departing(at: Date()))
     }
 
     func setCruise(_ kmh: Double) {
@@ -163,6 +206,99 @@ final class LocationEngine: ObservableObject {
         var p = sim.profile
         p.cruiseKmh = kmh
         sim.update(profile: p)
+        recomputeTimes()
+    }
+
+    // MARK: - Arrival times and Live Activity
+
+    private func recomputeTimes() {
+        timesTask?.cancel()
+        // After a change of speed the old times stay visible until the new ones are ready.
+        if timesPlan != plan?.path {
+            timesPlan = plan?.path
+            times = nil
+            arrival = nil
+            nextArrival = nil
+        }
+        guard let plan, let profile = simulator?.profile else { return }
+        timesTask = Task { [weak self] in
+            // The speed slider changes many times in a row.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached(priority: .utility) { TravelTimes(plan: plan, profile: profile) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.times = result
+            self.updateArrival()
+            self.updateLiveActivity()
+        }
+    }
+
+    /// Next real station; traffic lights are not worth mentioning.
+    var nextStation: RouteStop? {
+        guard let s = sample else { return nil }
+        if let next = s.nextStop, !next.isSignal { return next }
+        guard s.lap == 0 else { return nil }
+        return plan?.stations.first { $0.distance > s.distanceTravelled + 1 }
+    }
+
+    private func updateArrival() {
+        guard let s = sample, let plan, s.phase != .finished, s.lap == 0 else {
+            if arrival != nil { arrival = nil }
+            if nextArrival != nil { nextArrival = nil }
+            return
+        }
+        var end: Date?, next: Date?
+        if simulator?.followsTimetable == true, let t = plan.timetable {
+            end = max(t.arrival, Date())
+            next = nextStation == nil ? nil : (s.plannedArrival ?? nextStation?.arrival)
+        } else if let times {
+            let wait = s.phase == .dwelling ? s.dwellRemaining : 0
+            end = Date().addingTimeInterval(times.remaining(from: s.distanceTravelled) + wait)
+            next = nextStation.map { Date().addingTimeInterval(times.seconds(from: s.distanceTravelled, to: $0.distance) + wait) }
+        }
+        // Small corrections would make the display restless.
+        func settle(_ old: Date?, _ new: Date?) -> Date? {
+            if let old, let new, abs(old.timeIntervalSince(new)) < 20 { return old }
+            return new
+        }
+        let a = settle(arrival, end), n = settle(nextArrival, next)
+        if a != arrival { arrival = a }
+        if n != nextArrival { nextArrival = n }
+    }
+
+    private var liveState: DriveActivityAttributes.ContentState? {
+        guard let plan, let s = sample else { return nil }
+        let total = s.distanceTravelled + s.distanceRemaining
+        let status: String
+        if connection != .connected { status = connection == .connecting ? "Verbinde…" : "Keine Verbindung" } else {
+            switch s.phase {
+            case .accelerating, .cruising: status = "Fährt"
+            case .braking: status = "Bremst"
+            case .dwelling:
+                if let t = s.plannedDeparture { status = "Ab \(clockTime(t))" } else { status = "Hält" }
+            case .stoppedByUser: status = "Angehalten"
+            case .finished: status = "Angekommen"
+            }
+        }
+        let limit = s.speedLimit.flatMap { $0 < SpeedZone.unlimited ? Int($0) : nil }
+        return .init(speed: Int(s.speedKmh.rounded()), limit: limit, status: status,
+                     next: nextStation?.name ?? plan.endName ?? "Ziel", nextArrival: nextStation == nil ? nil : nextArrival,
+                     arrival: arrival, progress: total > 0 ? s.distanceTravelled / total : 0,
+                     paused: braking, finished: s.phase == .finished)
+    }
+
+    /// Only car and train drives. iOS allows starting it only in the foreground.
+    func startLiveActivityIfNeeded() {
+        guard settings.liveActivity, let plan, plan.mode == .driving || plan.mode == .train, let state = liveState else {
+            live.end()
+            return
+        }
+        guard !live.isActive, UIApplication.shared.applicationState != .background else { return }
+        live.start(DriveActivityAttributes(isTrain: plan.mode == .train, destination: plan.endName ?? "Ziel"), state: state)
+    }
+
+    private func updateLiveActivity() {
+        if live.isActive, let state = liveState { live.update(state) }
     }
 
     /// The only way a session ends: clears the simulated location and disconnects.
@@ -178,6 +314,9 @@ final class LocationEngine: ObservableObject {
         sample = nil
         fixed = nil
         braking = false
+        setup = nil
+        live.end()
+        recomputeTimes()
         SimulationIntent.clear()
         if !backgroundHeld { keeper.stop() }
         var cleared = false
@@ -192,6 +331,8 @@ final class LocationEngine: ObservableObject {
             cleared = (try? await fresh.perform(timeout: 25) { try $0.clearLocation() }) != nil
             fresh.markDead()
         }
+        // Something new may have been started in the meantime.
+        guard !isRunning else { return }
         simulated = nil
         connection = .idle
         lostSince = nil
@@ -208,7 +349,7 @@ final class LocationEngine: ObservableObject {
         case .route:
             if let p = intent.plan {
                 append("Setze letzte Route fort")
-                startRoute(p, cruiseKmh: settings.speed(for: p.mode), progress: intent.progress)
+                startRoute(p, progress: intent.progress)
             }
         }
     }
@@ -216,9 +357,31 @@ final class LocationEngine: ObservableObject {
     /// Re-establishes the connection right away (e.g. after the app returns to the foreground).
     func nudge() {
         guard isRunning else { return }
-        if link?.isDead == true { link = nil }
+        startLiveActivityIfNeeded()
+        guard !mounting else { return }
+        if connection != .connected {
+            // Do not sit out the pause between two attempts.
+            loop?.cancel()
+            loop = nil
+            failures = 0
+            link?.stopHeartbeat()
+            link?.markDead()
+            link = nil
+            connection = .connecting
+        } else if link?.isDead == true {
+            link = nil
+        }
         ensureLoop()
     }
+
+    /// Standing somewhere for good: the next drive can start here without stopping first.
+    var canContinueFromHere: Bool {
+        if case .fixed = activity { return true }
+        return sample?.phase == .finished
+    }
+
+    /// iOS is still going to ask for the location permission.
+    var permissionPending: Bool { keeper.permissionPending }
 
     func holdBackground(_ hold: Bool) {
         backgroundHeld = hold
@@ -244,7 +407,8 @@ final class LocationEngine: ObservableObject {
         // Let iOS finish saving its side of the pairing.
         await sleep(seconds: 1.5)
         for attempt in 1...3 {
-            if let mounted = await checkDDI() {
+            if var mounted = await checkDDI() {
+                if !mounted && settings.autoMountDDI { mounted = await mountDDI { _ in } }
                 return mounted
                     ? "Verbindung klappt. Du kannst auf der Karte loslegen."
                     : "Verbindung klappt. Es fehlt noch das Developer Disk Image: im Tab „Verbindung“ auf „Herunterladen & mounten“ tippen."
@@ -373,9 +537,14 @@ final class LocationEngine: ObservableObject {
                 break
             }
 
+            updateArrival()
+            updateLiveActivity()
+
             if connection != .connected && !connection.isProblem { connection = .connecting }
+            let vpnOff = connection != .connected && LocalDevVPN.isResponsible(for: settings.deviceIP)
+                && !LocalDevVPN.isUp(ip: settings.deviceIP)
             do {
-                try await send(target, over: link, timeout: failures == 0 && connection == .connected ? 6 : 30)
+                try await send(target, over: link, timeout: failures == 0 && connection == .connected ? 6 : (vpnOff ? 8 : 30))
                 guard alive() else { break }
                 if connection != .connected {
                     append("Verbunden mit \(settings.deviceIP)")
@@ -405,6 +574,17 @@ final class LocationEngine: ObservableObject {
                     dropLink(reason: msg)
                 }
                 connection = .reconnecting(attempt: failures, reason: msg)
+                if settings.autoMountDDI, !vpnOff, failures == 1 || failures % 6 == 0 {
+                    let mounted = await mountIfMissing()
+                    guard alive() else { break }
+                    if mounted {
+                        failures = 0
+                        dropLink(reason: "Disk Image ist jetzt gemountet")
+                        resetMotion()
+                        connection = .connecting
+                        continue
+                    }
+                }
                 if lostSince == nil { lostSince = Date() }
                 if let since = lostSince, Date().timeIntervalSince(since) > 15, !notifiedLoss, settings.notifyOnConnectionLoss {
                     notifiedLoss = true
@@ -470,22 +650,46 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    /// True when the image was missing and is mounted now.
+    private func mountIfMissing() async -> Bool {
+        guard let pairing = PairingStore.load(), !mounting else { return false }
+        let ip = settings.deviceIP, rpPort = settings.rpPort
+        let status = try? await DeviceLink.bounded(timeout: 20) {
+            try DeviceLink.ddiMounted(ip: ip, pairing: pairing, rpPortOverride: rpPort)
+        }
+        guard status == false, isRunning else { return false }
+        setup = "Disk Image wird eingerichtet…"
+        connection = .connecting
+        let ok = await mountDDI { [weak self] in self?.setup = $0 }
+        setup = nil
+        return ok
+    }
+
     func mountDDI(progress: @escaping @MainActor (String) -> Void) async -> Bool {
         guard let pairing = PairingStore.load() else { fail("Noch nicht gekoppelt."); return false }
+        guard !mounting else { progress("Läuft schon…"); return false }
+        mounting = true
+        defer { mounting = false }
         let ip = settings.deviceIP, rpPort = settings.rpPort
-        do {
-            let files = try await DDIDownloader.ensureFiles(progress: progress)
-            progress("Mounte Image (kann eine Minute dauern)…")
-            try await DeviceLink.bounded(timeout: 300) {
-                try DeviceLink.mountDDI(ip: ip, pairing: pairing, rpPortOverride: rpPort, image: files.image,
-                                        trustCache: files.trustCache, manifest: files.manifest)
+        // A second try with fresh files, in case the stored ones are too old for this iOS.
+        for attempt in 1...2 {
+            let cached = DDIDownloader.isCached
+            do {
+                let files = try await DDIDownloader.ensureFiles(progress: progress)
+                progress("Disk Image wird gemountet…")
+                try await DeviceLink.bounded(timeout: 300) {
+                    try DeviceLink.mountDDI(ip: ip, pairing: pairing, rpPortOverride: rpPort, image: files.image,
+                                            trustCache: files.trustCache, manifest: files.manifest)
+                }
+                append("Developer Disk Image gemountet.")
+                return true
+            } catch {
+                fail(error.localizedDescription)
+                guard cached, attempt == 1, (error as? DeviceError)?.code != DeviceError.timeout.code else { return false }
+                DDIDownloader.clear()
             }
-            append("Developer Disk Image gemountet.")
-            return true
-        } catch {
-            fail(error.localizedDescription)
-            return false
         }
+        return false
     }
 }
 
@@ -503,6 +707,14 @@ enum DDIDownloader {
         return dir
     }
 
+    static var isCached: Bool {
+        names.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+    }
+
+    static func clear() {
+        for name in names { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
+    }
+
     @MainActor
     static func ensureFiles(progress: @escaping @MainActor (String) -> Void) async throws -> Files {
         var out: [Data] = []
@@ -512,7 +724,7 @@ enum DDIDownloader {
                 out.append(d)
                 continue
             }
-            progress("Lade \(name)…")
+            progress("Disk Image wird geladen…")
             let (tmp, resp) = try await URLSession.shared.download(from: base.appendingPathComponent(name))
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 throw DeviceError(message: "Download von \(name) fehlgeschlagen (HTTP \(http.statusCode))", code: -2)

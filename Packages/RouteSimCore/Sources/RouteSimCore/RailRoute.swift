@@ -66,6 +66,8 @@ public enum RailRoute {
         let lon: Double?
         let tags: [String: String]?
         let members: [Member]?
+        /// Only for ways.
+        let geometry: [LatLon?]?
     }
 
     /// One train line found between the two places.
