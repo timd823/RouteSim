@@ -38,8 +38,10 @@ public enum TravelMode: String, Codable, CaseIterable, Identifiable, Sendable {
                                  lateralAcceleration: 2.2, curveWindow: 20, minCurveKmh: 12,
                                  spacing: 8, stopDwell: 0, speedVariation: 0.04)
         case .train:
+            // Track is tilted in curves, so trains take them much faster than the comfortable
+            // 0.65 m/s² alone would allow. Lower values cannot keep real timetables.
             return MotionProfile(cruiseKmh: 120, acceleration: 0.6, deceleration: 0.7,
-                                 lateralAcceleration: 0.65, curveWindow: 120, minCurveKmh: 30,
+                                 lateralAcceleration: 1.5, curveWindow: 240, minCurveKmh: 30,
                                  spacing: 15, stopDwell: 40, speedVariation: 0.01)
         }
     }

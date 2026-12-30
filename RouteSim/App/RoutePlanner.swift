@@ -81,6 +81,8 @@ enum RoutePlanner {
     static func reverseName(_ c: Coordinate) async -> String {
         let geocoder = CLGeocoder()
         if let p = try? await geocoder.reverseGeocodeLocation(CLLocation(latitude: c.latitude, longitude: c.longitude)).first {
+            // The name of a whole district says little; the street is better.
+            if let street = p.thoroughfare, p.name == nil || p.name == p.subLocality || p.name == p.locality { return street }
             return p.name ?? p.locality ?? String(format: "%.4f, %.4f", c.latitude, c.longitude)
         }
         return String(format: "%.4f, %.4f", c.latitude, c.longitude)

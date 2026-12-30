@@ -147,7 +147,7 @@ final class MotionTests: XCTestCase {
     func testGentleCurveKeepsSpeed() {
         var profile = TravelMode.train.defaultProfile
         profile.speedVariation = 0
-        // Arc with 2 km radius: allowed sqrt(0.65*2000)=36 m/s = 130 km/h > 120.
+        // Arc with 2 km radius: allowed sqrt(1.5*2000)=55 m/s = 197 km/h > 120.
         var pts: [Coordinate] = []
         for k in 0...60 {
             let a = Double(k) / 60 * (.pi / 2)

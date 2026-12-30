@@ -94,10 +94,17 @@ final class PlannerModel: ObservableObject {
         discard()
     }
 
+    private var taps = 0
+
     func place(_ c: Coordinate) async {
         let target = picking
         if target != .waypoint { picking = .none }
-        set(Place(name: await RoutePlanner.reverseName(c), coordinate: c), as: target)
+        taps += 1
+        let tap = taps
+        let name = await RoutePlanner.reverseName(c)
+        // Tapped somewhere else while the name was loading: the newer tap counts.
+        guard target == .waypoint || tap == taps else { return }
+        set(Place(name: name, coordinate: c), as: target)
     }
 
     func swap() {

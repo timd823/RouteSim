@@ -204,7 +204,7 @@ struct RouteProgress: View {
         GeometryReader { geo in
             let width = geo.size.width
             ZStack(alignment: .leading) {
-                Capsule().fill(.primary.opacity(0.1)).frame(height: 6)
+                Capsule().fill(.primary.opacity(0.18)).frame(height: 6)
                 Capsule().fill(Theme.gradient(plan.mode.tint))
                     .frame(width: max(6, width * sample.distanceTravelled / total), height: 6)
                 if plan.stations.count <= 30 && sample.lap == 0 {
@@ -214,6 +214,10 @@ struct RouteProgress: View {
                             .offset(x: min(width - 9, max(0, width * stop.distance / total - 4.5)))
                     }
                 }
+                Circle().fill(.white).frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(plan.mode.tint, lineWidth: 3))
+                    .shadow(color: .black.opacity(0.2), radius: 2, y: 1)
+                    .offset(x: min(width - 12, max(0, width * sample.distanceTravelled / total - 6)))
             }
             .frame(maxHeight: .infinity)
         }

@@ -34,7 +34,7 @@ struct MapScreen: View {
             statusBarFade
             VStack(spacing: 10) {
                 topBar
-                if planner.picking != .none { pickBanner }
+                if planner.picking != .none && !showSearch { pickBanner }
                 Spacer(minLength: 0)
                 bottomPanel
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
@@ -42,6 +42,7 @@ struct MapScreen: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
             .animation(.smooth(duration: 0.3), value: planner.picking)
+            .animation(.smooth(duration: 0.3), value: showSearch)
             if let launch {
                 LaunchAnimation(mode: launch.mode, destination: launch.destination) { self.launch = nil }
                     .id(launch.id)
@@ -655,7 +656,8 @@ struct MapScreen: View {
             minLat = min(minLat, p.latitude); maxLat = max(maxLat, p.latitude)
             minLon = min(minLon, p.longitude); maxLon = max(maxLon, p.longitude)
         }
-        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2)
+        // A little further north: the pins stand on top of their places.
+        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2 + (maxLat - minLat) * 0.15, longitude: (minLon + maxLon) / 2)
         let span = MKCoordinateSpan(latitudeDelta: max(0.005, (maxLat - minLat) * 1.9), longitudeDelta: max(0.005, (maxLon - minLon) * 1.5))
         followVehicle = false
         withAnimation(.smooth) { camera = .region(MKCoordinateRegion(center: center, span: span)) }

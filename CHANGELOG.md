@@ -10,6 +10,7 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 **Behoben**
 
+- Züge halten den Fahrplan jetzt ein. Bisher bremsten sie in Kurven viel zu stark: Ein ICE Hamburg–Berlin war bis zu 10 Minuten zu spät und raste dazwischen mit 300 km/h.
 - Hat ein Zug Verspätung, zum Beispiel nach „Anhalten“, stimmt die angezeigte Ankunft jetzt
 - „Sofort starten“ bei einem schon abgefahrenen Zug beginnt am ersten Bahnhof statt mitten auf der Strecke
 - Ist der geplante Zug inzwischen weg, sucht RouteSim beim Zurückkehren die nächsten
@@ -21,6 +22,7 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 - Lange Routen brauchen viel weniger Speicher und Rechenzeit, App-Start und Karte sind dadurch flüssiger
 - Zugauswahl mit Fahrzeit und Zugnummer
+- Fahrtbalken mit deutlicherem Fortschritt, wie in der Dynamic Island
 - Uhrzeit oben bleibt über der Karte lesbar
 - Am Sperrbildschirm steht jetzt auch „Rote Ampel“
 

@@ -181,6 +181,22 @@ final class TimetableTests: XCTestCase {
         XCTAssertGreaterThan(sim.currentSpeed, 0)
     }
 
+    func testTrainsTakeCurvesLikeRealOnes() {
+        func limit(radius: Double) -> Double {
+            let arc = Polyline((0...60).map { i in
+                let a = Double(i) * 50 / radius
+                return TestGeo.p(radius * sin(a), radius * (1 - cos(a)))
+            })
+            let p = TravelMode.train.defaultProfile.sanitized
+            let env = SpeedEnvelope(path: arc.resampled(spacing: p.spacing), stops: [], profile: p, stopAtEnd: false)
+            return env.allowed(at: 1500) * 3.6
+        }
+        // A main line for 160 km/h has curves of about 1400 m.
+        XCTAssertGreaterThan(limit(radius: 1400), 150)
+        // In the tight curves near stations it still slows down.
+        XCTAssertLessThan(limit(radius: 300), 85)
+    }
+
     func testDelayAfterALongPause() {
         var t = 0.0
         let sim = MotionSimulator(plan: plan, profile: TravelMode.train.defaultProfile, followTimetable: true, now: { self.t0 + t })
