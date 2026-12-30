@@ -6,6 +6,11 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 - Ideen: Fußweg zum Bahnhof mitsimulieren, Abfahrtszeit für Züge selbst wählen
 
+## 1.2.2
+
+- Bei „Hin und zurück“ sind rote Ampeln auch auf dem Rückweg Ampeln und keine Bahnhöfe
+- Nach „Anhalten“ zeigt die Dynamic Island sofort „Bremst“
+
 ## 1.2.1
 
 **Behoben**

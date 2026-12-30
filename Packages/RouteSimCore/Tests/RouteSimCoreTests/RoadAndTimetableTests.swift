@@ -111,6 +111,15 @@ final class RoadDataTests: XCTestCase {
         XCTAssertEqual(r.speedLimit(at: 2100), 30)
     }
 
+    func testRedLightsStayRedLightsOnTheWayBack() {
+        var p = plan
+        p.stops = [RouteStop(id: 0, name: "Rote Ampel", coordinate: p.path.coordinate(at: 500), distance: 500, dwell: 20, signal: true)]
+        let r = p.reversed()
+        XCTAssertEqual(r.signalCount, 1)
+        XCTAssertTrue(r.stations.isEmpty)
+        XCTAssertEqual(r.stops[0].distance, p.path.length - 500, accuracy: 0.01)
+    }
+
     func testQueriesStaySmall() {
         let long = Polyline((0...4000).map { TestGeo.p(Double($0) * 25, sin(Double($0) / 9) * 60) })
         let q = RoadData.queries(for: long)

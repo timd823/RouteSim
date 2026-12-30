@@ -123,6 +123,15 @@ jobs:
           {
             echo "## Was ist neu in $VERSION"
             section "$VERSION"
+            # Everything since the version the user has tested, the page of each beta replaces the last one.
+            STABLE=$(gh release view latest --json name --jq .name 2>/dev/null | sed 's/^RouteSim //' || true)
+            OLDER=$(awk -v cur="## $VERSION" -v stable="## $STABLE" '
+              $0 == stable {exit} $0 == cur {seen=1; on=0; next} /^## / {on=seen; if (on) {print "#" $0; next}} on' CHANGELOG.md)
+            if [ -n "$STABLE" ] && [ "$STABLE" != "$VERSION" ] && [ -n "$OLDER" ]; then
+              echo "## Außerdem neu seit $STABLE"
+              echo "$OLDER"
+              echo
+            fi
             echo "## Als Nächstes"
             section "Als Nächstes"
             echo "---"

@@ -279,7 +279,7 @@ final class LocationEngine: ObservableObject {
         let status: String
         if connection != .connected { status = connection == .connecting ? "Verbinde…" : "Keine Verbindung" } else {
             switch s.phase {
-            case .accelerating, .cruising: status = "Fährt"
+            case .accelerating, .cruising: status = braking ? "Bremst" : "Fährt"
             case .braking: status = "Bremst"
             case .dwelling:
                 if let t = s.plannedDeparture { status = "Ab \(clockTime(t))" } else { status = isAtSignal ? "Rote Ampel" : "Hält" }

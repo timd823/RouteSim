@@ -85,7 +85,7 @@ public struct RoutePlan: Codable, Sendable, Equatable {
     public func reversed() -> RoutePlan {
         let len = path.length
         let rev = stops.reversed().enumerated().map { i, s in
-            RouteStop(id: i, name: s.name, coordinate: s.coordinate, distance: len - s.distance, dwell: s.dwell)
+            RouteStop(id: i, name: s.name, coordinate: s.coordinate, distance: len - s.distance, dwell: s.dwell, signal: s.signal)
         }
         var plan = RoutePlan(name: name, mode: mode, path: path.reversed(), stops: Array(rev),
                              startName: endName, endName: startName)
