@@ -22,7 +22,12 @@ struct RSSession {
     RsdHandshakeHandle *handshake;
     RemoteServerHandle *remote_server;
     LocationSimulationHandle *location;
+    /// The location was last set through the CoreDevice service (the one with a speed).
+    int motion;
 };
+
+/// Limit for one try of a CoreDevice request; it normally takes well under 100 ms.
+#define RS_MOTION_TIMEOUT_MS 2000
 
 struct RSHeartbeat {
     HeartbeatClientHandle *client;
@@ -272,9 +277,6 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
     return rc;
 }
 
-/// Common tail: DVT remote server + location simulation over an open tunnel.
-static int rs_session_finish(RSSession *s, char *err, size_t err_len);
-
 int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
                     size_t pairing_len, RSSession **out, char *err, size_t err_len) {
     if (out == NULL) {
@@ -294,9 +296,6 @@ int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
     }
     int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &s->adapter,
                           &s->handshake, err, err_len);
-    if (rc == 0) {
-        rc = rs_session_finish(s, err, err_len);
-    }
     if (rc != 0) {
         rs_session_close(s);
         return rc;
@@ -305,40 +304,107 @@ int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
     return 0;
 }
 
-static int rs_session_finish(RSSession *s, char *err, size_t err_len) {
-    int rc;
-    rc = rs_take_err(remote_server_connect_rsd(s->adapter, s->handshake, &s->remote_server),
-                     err, err_len, "DVT (developer disk image mounted? Developer Mode on?)");
-    if (rc != 0) {
-        return rc;
+/// Connects to the DVT location service on first use.
+static int rs_session_dvt(RSSession *s, char *err, size_t err_len) {
+    if (s->location != NULL) {
+        return 0;
     }
-
-    rc = rs_take_err(location_simulation_new(s->remote_server, &s->location), err, err_len,
-                     "location service");
-    if (rc != 0) {
-        return rc;
+    int rc = 0;
+    if (s->remote_server == NULL) {
+        rc = rs_take_err(remote_server_connect_rsd(s->adapter, s->handshake, &s->remote_server),
+                         err, err_len, "DVT (developer disk image mounted? Developer Mode on?)");
     }
-
-    return 0;
+    if (rc == 0) {
+        rc = rs_take_err(location_simulation_new(s->remote_server, &s->location), err, err_len,
+                         "location service");
+    }
+    return rc;
 }
 
+static int rs_session_has_motion(RSSession *s) {
+    bool available = false;
+    IdeviceFfiError *e = rsd_service_available(s->handshake,
+                                               "com.apple.coredevice.locationservice", &available);
+    if (e != NULL) {
+        idevice_error_free(e);
+        return 0;
+    }
+    return available;
+}
+
+int rs_session_play(RSSession *s, const double *coordinates, size_t count, double speed,
+                    double step, char *err, size_t err_len) {
+    if (s == NULL || coordinates == NULL || count < 2) {
+        rs_write_err(err, err_len, "send speed", "not connected or no route");
+        return -1;
+    }
+    if (!rs_session_has_motion(s)) {
+        rs_write_err(err, err_len, "send speed", "this iPhone does not offer the service");
+        return RS_ERR_NO_MOTION;
+    }
+    int rc = rs_take_err(rs_motion_play(s->adapter, s->handshake, coordinates, count, speed, step,
+                                        RS_MOTION_TIMEOUT_MS),
+                         err, err_len, "send speed");
+    // Even a request without an answer may have reached the device.
+    s->motion = 1;
+    return rc;
+}
 
 int rs_session_set_location(RSSession *s, double latitude, double longitude,
                             char *err, size_t err_len) {
-    if (s == NULL || s->location == NULL) {
+    if (s == NULL) {
         rs_write_err(err, err_len, "set location", "not connected");
         return -1;
     }
-    return rs_take_err(location_simulation_set(s->location, latitude, longitude), err, err_len,
-                       "set location");
+    if (s->motion) {
+        // Stay with the service that currently holds the location.
+        const double point[2] = {latitude, longitude};
+        IdeviceFfiError *e = rs_motion_play(s->adapter, s->handshake, point, 1, 0, 0,
+                                            RS_MOTION_TIMEOUT_MS);
+        if (e == NULL) {
+            return 0;
+        }
+        idevice_error_free(e);
+    }
+    int rc = rs_session_dvt(s, err, err_len);
+    if (rc == 0) {
+        rc = rs_take_err(location_simulation_set(s->location, latitude, longitude), err, err_len,
+                         "set location");
+    }
+    return rc;
 }
 
 int rs_session_clear_location(RSSession *s, char *err, size_t err_len) {
-    if (s == NULL || s->location == NULL) {
+    if (s == NULL) {
         rs_write_err(err, err_len, "clear location", "not connected");
         return -1;
     }
-    return rs_take_err(location_simulation_clear(s->location), err, err_len, "clear location");
+    // Either service may hold a location, also one from before the app was restarted.
+    int motion_rc = RS_ERR_NO_MOTION;
+    if (rs_session_has_motion(s)) {
+        motion_rc = rs_take_err(rs_motion_clear(s->adapter, s->handshake, RS_MOTION_TIMEOUT_MS),
+                                err, err_len, "clear location");
+        if (motion_rc != 0 && s->motion) {
+            return motion_rc;
+        }
+    }
+    int dvt_was_open = s->location != NULL;
+    char dvt_err[256] = "";
+    int rc = rs_session_dvt(s, dvt_err, sizeof dvt_err);
+    if (rc == 0) {
+        rc = rs_take_err(location_simulation_clear(s->location), dvt_err, sizeof dvt_err,
+                         "clear location");
+    }
+    if (rc != 0 && !dvt_was_open && motion_rc == 0) {
+        rc = 0;
+    }
+    if (rc != 0 && err != NULL && err_len > 0) {
+        snprintf(err, err_len, "%s", dvt_err);
+    }
+    if (rc == 0) {
+        s->motion = 0;
+    }
+    return rc;
 }
 
 void rs_session_close(RSSession *s) {

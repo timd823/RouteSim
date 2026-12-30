@@ -94,9 +94,15 @@ public final class MotionSimulator {
     /// Final approach speed to a stop in m/s.
     static let creepSpeed = 0.3
 
+    /// Smaller changes (m/s²) are natural variation and still count as cruising.
+    static let steadyAcceleration = 0.1
+
     public var currentSpeed: Double { v }
     public var isFinished: Bool { finished }
     public var routeLength: Double { path.length }
+
+    /// Points of the route between two distances, in the current driving direction.
+    func routeAhead(from a: Double, to b: Double) -> [Coordinate] { path.slice(from: a, to: b).points }
 
     /// Changes speed/profile while moving; the envelope is rebuilt when braking values change.
     public func update(profile newProfile: MotionProfile) {
@@ -199,9 +205,9 @@ public final class MotionSimulator {
         v = newV
         if userBrake && v == 0 {
             lastPhase = .stoppedByUser
-        } else if v > previous + 1e-6 {
+        } else if v > previous + Self.steadyAcceleration * dt {
             lastPhase = .accelerating
-        } else if v < previous - 1e-6 {
+        } else if v < previous - Self.steadyAcceleration * dt {
             lastPhase = .braking
         } else {
             lastPhase = v > 0 ? .cruising : lastPhase

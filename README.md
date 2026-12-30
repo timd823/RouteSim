@@ -5,9 +5,11 @@ iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über 
 - **Fester Standort**: Punkt auf der Karte antippen oder suchen.
 - **Routen**: zu Fuß, mit dem Fahrrad, mit dem Auto (Apple-Karten-Routen), mit eigenen Zwischenpunkten oder als GPX-Import.
 - **Zug**: echte Verbindungen aus dem Fahrplan mit allen Zwischenhalten, auch mit Umstieg und wenn der Bahnhof einige Kilometer außerhalb liegt. Der Zug fährt die Gleise ab, bremst in Kurven, hält an jeder Station bis 0 km/h, wartet und beschleunigt wieder.
-- **Realistische Geschwindigkeit**: einstellbares Tempo, das sich auch während der Fahrt ändern lässt. Beschleunigen, Kurvenbremsung, leichte natürliche Tempo-Schwankung und ein Knopf „Bremsen & halten“.
+- **Realistische Geschwindigkeit**: einstellbares Tempo, das sich auch während der Fahrt ändern lässt. Beschleunigen, Kurvenbremsung, leichte natürliche Tempo-Schwankung und ein Knopf „Anhalten“.
+- **km/h in GPS-Apps** (iOS 27+): Während einer Fahrt bekommt iOS auch Tempo und Richtung, sodass Navigations- und Tacho-Apps km/h anzeigen. Die Karte zeigt an, welches Tempo iOS den Apps wirklich meldet. Geht das auf einem iPhone nicht, läuft der Standort ohne Tempo weiter. Abschaltbar in den Einstellungen.
+- **Liquid Glass** ab iOS 26, darunter eine Variante mit unscharfem Material.
 - **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App wird die letzte Sitzung fortgesetzt.
-- **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („iPhone bestätigt“).
+- **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („Bestätigt“).
 
 > Der simulierte Standort gilt immer für **alle Apps**. iOS bietet ohne Jailbreak keine Auswahl einzelner Apps.
 
@@ -32,6 +34,7 @@ Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloa
 
 | Pfad | Inhalt |
 | --- | --- |
+| `native/rs_motion.rs` | Eigene Ergänzung zu idevice: Fahrt mit Tempo über den CoreDevice-Standortdienst. |
 | `Packages/RouteSimCore` | Plattformunabhängiger Kern: Geometrie, Geschwindigkeitsprofil, Simulator, GPX, Zugsuche (Transitous, OpenStreetMap). Mit Tests. |
 | `RouteSim/Bridge` | Kleine C-Schicht über [idevice](https://github.com/jkcoxson/idevice) (Tunnel, Standortdienst, Heartbeat, Disk-Image, Koppeln per Code). |
 | `RouteSim/App` | SwiftUI-App. |

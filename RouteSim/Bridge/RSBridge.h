@@ -27,12 +27,22 @@ void rs_bridge_init(uint64_t timeout_seconds);
 /// without connecting. 0 = accepted.
 int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len);
 
-/// Opens a tunnel to the device at `ip` (e.g. "10.7.0.1" with LocalDevVPN) and
-/// connects to the DVT location simulation service. `rp_port` is the port of the
+/// Opens a tunnel to the device at `ip` (e.g. "10.7.0.1" with LocalDevVPN). The location
+/// services are connected when they are first used. `rp_port` is the port of the
 /// iPhone's remotepairing service (0 = RS_RP_DEFAULT_PORT). The same applies below.
 int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
                     RSSession **out, char *err, size_t err_len);
 
+/// The iPhone has no service that takes a speed (iOS before 27, or an old disk image).
+#define RS_ERR_NO_MOTION (-30)
+
+/// Moves the device along `count` >= 2 points (latitude, longitude, ...) at `speed` m/s, so
+/// that apps also see speed and direction. `step` = metres between two updates. The device
+/// stays at the last point, so send the next piece before it gets there.
+int rs_session_play(RSSession *session, const double *coordinates, size_t count, double speed,
+                    double step, char *err, size_t err_len);
+
+/// Sets a fixed location. Apps see no speed.
 int rs_session_set_location(RSSession *session, double latitude, double longitude,
                             char *err, size_t err_len);
 

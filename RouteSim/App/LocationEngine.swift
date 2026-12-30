@@ -52,7 +52,15 @@ final class LocationEngine: ObservableObject {
     /// True when what iOS reports matches what we set (within 60 m).
     var isConfirmed: Bool {
         guard let r = reported, let s = simulated else { return false }
-        return Geo.distance(Coordinate(latitude: r.coordinate.latitude, longitude: r.coordinate.longitude), s) < 60
+        // At high speed the report is a few seconds, and so a longer way, behind.
+        let tolerance = 60 + 3 * (sample?.speed ?? 0)
+        return Geo.distance(Coordinate(latitude: r.coordinate.latitude, longitude: r.coordinate.longitude), s) < tolerance
+    }
+
+    /// Speed in km/h that iOS hands to apps right now; nil when it reports none.
+    var reportedSpeedKmh: Double? {
+        guard let r = reported, r.speed >= 0, Date().timeIntervalSince(reportedAt) < 15 else { return nil }
+        return r.speed * 3.6
     }
 
     private(set) var settings: AppSettings
@@ -69,11 +77,21 @@ final class LocationEngine: ObservableObject {
     private var notifiedLoss = false
     private var lastIntentSave = Date.distantPast
     private var lastStep = Date()
+    private var reportedAt = Date.distantPast
+    // Sending the speed (see MotionFeed).
+    private var feed = MotionFeed()
+    private var motionFailures = 0
+    /// This run goes on without speed because the iPhone did not accept or apply it.
+    private var motionOff = false
+    private var unconfirmedSince: Date?
 
     init(settings: AppSettings) {
         self.settings = settings
         keeper.onReportedLocation = { [weak self] loc in
-            Task { @MainActor in self?.reported = loc }
+            Task { @MainActor in
+                self?.reported = loc
+                self?.reportedAt = Date()
+            }
         }
         keeper.onLog = { [weak self] msg in
             Task { @MainActor in self?.append(msg) }
@@ -86,7 +104,9 @@ final class LocationEngine: ObservableObject {
     func apply(settings new: AppSettings) {
         let audioChanged = new.backgroundAudio != settings.backgroundAudio
         let ipChanged = new.deviceIP != settings.deviceIP
+        let motionChanged = new.sendSpeed != settings.sendSpeed || new.updateInterval != settings.updateInterval
         settings = new
+        if motionChanged { resetMotion() }
         if audioChanged { keeper.setAudio(new.backgroundAudio || backgroundHeld) }
         if ipChanged { dropLink(reason: "Geräte-IP geändert") }
         if let sim = simulator, let mode = plan?.mode {
@@ -129,6 +149,7 @@ final class LocationEngine: ObservableObject {
         simulator = sim
         plan = newPlan
         fixed = nil
+        resetMotion()
         sample = sim.currentSample()
         activity = .route(newPlan.name)
         lastStep = Date()
@@ -162,7 +183,7 @@ final class LocationEngine: ObservableObject {
         var cleared = false
         if let old {
             old.stopHeartbeat()
-            cleared = (try? await old.perform(timeout: 6) { try $0.clearLocation() }) != nil
+            cleared = (try? await old.perform(timeout: 15) { try $0.clearLocation() }) != nil
             old.markDead()
         }
         if !cleared, let pairing = PairingStore.load() {
@@ -244,6 +265,69 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    private func resetMotion() {
+        feed = MotionFeed(lookahead: max(8, settings.updateInterval * 2 + 2))
+        motionFailures = 0
+        motionOff = false
+        unconfirmedSince = nil
+    }
+
+    private func disableMotion(_ reason: String) {
+        motionOff = true
+        feed.reset()
+        append("Tempo wird nicht mitgesendet: \(reason). Der Standort läuft normal weiter.")
+    }
+
+    /// Sends where the device should be. On a route iOS also gets the speed, if it can take it.
+    private func send(_ target: Coordinate, over link: DeviceLink, timeout: TimeInterval) async throws {
+        var giveUp: String?
+        if let sim = simulator, settings.sendSpeed, !motionOff {
+            let now = Date().timeIntervalSinceReferenceDate
+            let current = sim.currentSample()
+            if connection == .connected && !feed.needsLeg(for: current, at: now) { return }
+            let leg = sim.leg(seconds: feed.lookahead)
+            do {
+                try await link.perform(timeout: max(timeout, 12)) { try $0.play(leg) }
+                motionFailures = 0
+                feed.markSent(current, at: now)
+                return
+            } catch {
+                guard !Task.isCancelled else { throw error }
+                motionFailures += 1
+                if link.isDead { throw error }
+                feed.reset()
+                if (error as? DeviceError)?.code == DeviceError.noMotionCode {
+                    giveUp = "dieses iPhone bietet den Dienst nicht an (iOS 27 und ein aktuelles Developer Disk Image nötig)"
+                } else if motionFailures >= 3 {
+                    giveUp = error.localizedDescription
+                }
+                // The location itself matters more than the speed: send it the plain way.
+            }
+        }
+        try await link.perform(timeout: max(timeout, 8)) { try $0.setLocation(target.latitude, target.longitude) }
+        // Only now is it clear that the connection is fine and just the speed is the problem.
+        if let giveUp { disableMotion(giveUp) }
+    }
+
+    /// Accepted by the iPhone but not visible to apps? Then go back to the plain way.
+    private func checkMotionArrives() {
+        guard simulator != nil, settings.sendSpeed, !motionOff, !isConfirmed,
+              let r = reported, r.horizontalAccuracy >= 0, r.horizontalAccuracy < 200, // not "approximate"
+              Date().timeIntervalSince(reportedAt) < 5 else {
+            unconfirmedSince = nil
+            return
+        }
+        let since = unconfirmedSince ?? Date()
+        unconfirmedSince = since
+        if Date().timeIntervalSince(since) > 20 {
+            unconfirmedSince = nil
+            disableMotion("iOS hat die Fahrt nicht übernommen")
+            // A new connection starts with the plain service again.
+            dropLink(reason: "Standort ohne Tempo senden")
+            connection = .connecting
+        }
+    }
+
     private func dropLink(reason: String) {
         link?.stopHeartbeat()
         link?.markDead()
@@ -291,9 +375,7 @@ final class LocationEngine: ObservableObject {
 
             if connection != .connected && !connection.isProblem { connection = .connecting }
             do {
-                try await link.perform(timeout: failures == 0 && connection == .connected ? 6 : 30) {
-                    try $0.setLocation(target.latitude, target.longitude)
-                }
+                try await send(target, over: link, timeout: failures == 0 && connection == .connected ? 6 : 30)
                 guard alive() else { break }
                 if connection != .connected {
                     append("Verbunden mit \(settings.deviceIP)")
@@ -302,12 +384,20 @@ final class LocationEngine: ObservableObject {
                 connection = .connected
                 link.startHeartbeat()
                 simulated = target
+                checkMotionArrives()
                 failures = 0
                 lostSince = nil
                 notifiedLoss = false
                 lastError = nil
             } catch {
                 guard alive() else { break }
+                if connection == .connected, let sim = simulator {
+                    // Without us the iPhone drives on to the end of the last leg; go along, so
+                    // the position does not jump back after the reconnect.
+                    let coast = feed.coasting(at: started.timeIntervalSinceReferenceDate)
+                    if coast > 0 { sample = sim.step(coast) }
+                }
+                feed.reset()
                 failures += 1
                 let msg = error.localizedDescription
                 fail(msg)

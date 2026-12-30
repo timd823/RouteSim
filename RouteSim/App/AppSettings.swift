@@ -11,6 +11,8 @@ struct AppSettings: Codable, Equatable {
     var updateInterval: Double = 1.0
     /// Seconds between re-sends of a fixed location (also detects a dropped connection).
     var keepAliveInterval: Double = 3.0
+    /// Hand the driving speed to iOS, so GPS apps show km/h (iOS 27+).
+    var sendSpeed = true
     var backgroundAudio = true
     var autoResume = true
     var notifyOnConnectionLoss = true
@@ -64,6 +66,7 @@ struct AppSettings: Codable, Equatable {
         remotePairingPort = (try? c.decode(Int.self, forKey: .remotePairingPort)) ?? d.remotePairingPort
         updateInterval = (try? c.decode(Double.self, forKey: .updateInterval)) ?? d.updateInterval
         keepAliveInterval = (try? c.decode(Double.self, forKey: .keepAliveInterval)) ?? d.keepAliveInterval
+        sendSpeed = (try? c.decode(Bool.self, forKey: .sendSpeed)) ?? d.sendSpeed
         backgroundAudio = (try? c.decode(Bool.self, forKey: .backgroundAudio)) ?? d.backgroundAudio
         autoResume = (try? c.decode(Bool.self, forKey: .autoResume)) ?? d.autoResume
         notifyOnConnectionLoss = (try? c.decode(Bool.self, forKey: .notifyOnConnectionLoss)) ?? d.notifyOnConnectionLoss

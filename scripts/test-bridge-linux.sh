@@ -17,6 +17,7 @@ mkdir -p "$SIM/ffi/examples"
 cp "$ROOT/Tests/PairingSimulator/pair_sim.rs" "$SIM/ffi/examples/"
 cp "$IDEVICE/Cargo.lock" "$SIM/" 2>/dev/null || true
 FEATURES="$(sed -n 's/^FEATURES="\(.*\)"$/\1/p' "$ROOT/scripts/build-idevice.sh")"
+(cd "$IDEVICE/ffi" && cargo test --release --no-default-features --features "$FEATURES" --lib rs_motion)
 (cd "$SIM/ffi" && CARGO_TARGET_DIR="$IDEVICE/target/sim" \
   cargo build --no-default-features --features "$FEATURES" --example pair_sim)
 BIN="$ROOT/.build-idevice/bridgetest"

@@ -7,7 +7,7 @@ set -euo pipefail
 IDEVICE_REPO="https://github.com/jkcoxson/idevice"
 # Pinned so every build uses the same, tested library.
 IDEVICE_REV="b907d7887b8c71290970c94972ece1dc1d1bbe6a"
-FEATURES="ring,tcp,core_device_proxy,tunnel_tcp_stack,rsd,dvt,location_simulation,mobile_image_mounter,tss,heartbeat"
+FEATURES="ring,tcp,core_device_proxy,tunnel_tcp_stack,rsd,dvt,location_simulation,mobile_image_mounter,tss,heartbeat,core_device"
 
 TARGET="${1:-aarch64-apple-ios}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +20,9 @@ if [ ! -d "$WORK/.git" ]; then
 fi
 git -C "$WORK" fetch -q --depth 1 origin "$IDEVICE_REV"
 git -C "$WORK" checkout -q --force FETCH_HEAD
+# RouteSim's own FFI addition (location with speed).
+cp "$ROOT/native/rs_motion.rs" "$WORK/ffi/src/rs_motion.rs"
+echo 'pub mod rs_motion;' >> "$WORK/ffi/src/lib.rs"
 
 cd "$WORK/ffi"
 if [ "$TARGET" = "native" ]; then

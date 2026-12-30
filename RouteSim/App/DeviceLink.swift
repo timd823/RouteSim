@@ -1,10 +1,13 @@
 import Foundation
+import RouteSimCore
 
 struct DeviceError: LocalizedError {
     let message: String
     let code: Int32
 
     static let timeout = DeviceError(message: "Zeitüberschreitung – keine Antwort vom iPhone (LocalDevVPN an?)", code: -100)
+    /// The iPhone has no service that takes a speed.
+    static let noMotionCode: Int32 = -30
     static let closed = DeviceError(message: "Verbindung geschlossen", code: -101)
 
     var errorDescription: String? { message }
@@ -146,6 +149,17 @@ final class DeviceLink: @unchecked Sendable {
         } catch {
             closeSession()
             throw error
+        }
+    }
+
+    /// Lets the device drive a piece of the route itself, so apps also get speed and direction.
+    /// The connection stays open when only this service fails (code of the thrown error).
+    func play(_ leg: MotionLeg) throws {
+        if isDead { closeSession(); throw DeviceError.closed }
+        try openIfNeeded()
+        let coordinates = leg.points.flatMap { [$0.latitude, $0.longitude] }
+        try Self.call { err, len in
+            rs_session_play(session, coordinates, leg.points.count, leg.speed, leg.step, err, len)
         }
     }
 

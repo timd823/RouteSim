@@ -11,6 +11,7 @@ struct PairingView: View {
         NavigationStack {
             Form {
                 Section("Status") { status }
+                    .listRowBackground(Theme.row)
                 if pairing.progress.isRunning {
                     Section {
                         Button {
@@ -25,8 +26,10 @@ struct PairingView: View {
                     } footer: {
                         Text("RouteSim erscheint nicht? WLAN einschalten, RouteSim den Zugriff auf das lokale Netzwerk erlauben und die Seite „Entwicklermodus“ einmal schließen und neu öffnen. Solange RouteSim wartet, die App nicht aus dem App-Umschalter wischen.")
                     }
+                    .listRowBackground(Theme.row)
                 }
             }
+            .backdrop(Theme.accent)
             .navigationTitle("Koppeln")
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(pairing.progress.isRunning)

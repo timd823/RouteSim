@@ -41,6 +41,16 @@ public enum Geo {
         return (θ + 360).truncatingRemainder(dividingBy: 360)
     }
 
+    /// The point `distance` metres from `a` in direction `bearing` (degrees).
+    public static func destination(from a: Coordinate, bearing: Double, distance: Double) -> Coordinate {
+        let δ = distance / earthRadius, θ = rad(bearing), φ1 = rad(a.latitude)
+        let φ2 = asin(sin(φ1) * cos(δ) + cos(φ1) * sin(δ) * cos(θ))
+        let Δλ = atan2(sin(θ) * sin(δ) * cos(φ1), cos(δ) - sin(φ1) * sin(φ2))
+        var lon = a.longitude + deg(Δλ)
+        if lon > 180 { lon -= 360 } else if lon < -180 { lon += 360 }
+        return Coordinate(latitude: deg(φ2), longitude: lon)
+    }
+
     /// Linear interpolation; accurate enough for segments of a few hundred metres.
     public static func interpolate(_ a: Coordinate, _ b: Coordinate, _ t: Double) -> Coordinate {
         var dLon = b.longitude - a.longitude

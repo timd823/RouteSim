@@ -12,19 +12,24 @@ struct MapScreen: View {
     @State private var showGPXImport = false
     @State private var followVehicle = true
     @State private var panelExpanded = true
+    @State private var panelHeight: CGFloat = 0
+    @Namespace private var modeSelection
 
     var body: some View {
         ZStack(alignment: .top) {
             map
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 topBar
                 if planner.picking != .none { pickBanner }
-                Spacer()
+                Spacer(minLength: 0)
                 bottomPanel
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
+            .animation(.smooth(duration: 0.3), value: planner.picking)
         }
+        .onChange(of: planner.mode) { _, _ in planner.reset() }
         .sheet(isPresented: $showSearch) {
             PlaceSearchSheet(near: engine.simulated ?? planner.start?.coordinate) { place in
                 Task { await planner.place(place.coordinate, named: place.name) }
@@ -64,12 +69,12 @@ struct MapScreen: View {
                 UserAnnotation()
                 if let plan = displayedPlan {
                     MapPolyline(coordinates: plan.path.points.map(\.cl))
-                        .stroke(plan.mode == .train ? Color.purple : Color.blue, lineWidth: 5)
+                        .stroke(plan.mode.tint, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
                     ForEach(plan.stops) { stop in
                         Annotation(stop.name, coordinate: stop.coordinate.cl) {
                             Image(systemName: "tram.circle.fill")
                                 .font(.title3)
-                                .foregroundStyle(.white, .purple)
+                                .foregroundStyle(.white, plan.mode.tint)
                         }
                     }
                 }
@@ -96,6 +101,9 @@ struct MapScreen: View {
                 MapCompass()
                 MapScaleView()
             }
+            // Keeps the camera centre, compass and legal text clear of the floating panels.
+            .safeAreaPadding(.top, 62)
+            .safeAreaPadding(.bottom, panelHeight + 10)
             .onTapGesture { point in
                 guard planner.picking != .none || (!engine.isRunning && planner.mode == .fixed),
                       let c = proxy.convert(point, from: .local) else { return }
@@ -110,39 +118,52 @@ struct MapScreen: View {
     // MARK: Top
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            Button { showSearch = true } label: {
-                Label("Ort oder Bahnhof suchen", systemImage: "magnifyingglass")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        GlassGroup {
+            HStack(spacing: 10) {
+                Button { showSearch = true } label: {
+                    Label("Ort oder Bahnhof suchen", systemImage: "magnifyingglass")
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .frame(height: 50)
+                        .contentShape(Capsule())
+                        .glass(in: Capsule(), interactive: true)
+                }
+                Button {
+                    followVehicle = true
+                    if let c = engine.simulated {
+                        camera = .camera(MapCamera(centerCoordinate: c.cl, distance: cameraDistance))
+                    } else {
+                        camera = .userLocation(fallback: .automatic)
+                    }
+                } label: {
+                    Image(systemName: followVehicle ? "location.fill" : "location")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 50, height: 50)
+                        .contentShape(Circle())
+                        .glass(in: Circle(), interactive: true)
+                }
+                .accessibilityLabel("Auf Standort zentrieren")
             }
             .buttonStyle(.plain)
-            Button {
-                followVehicle = true
-                if let c = engine.simulated {
-                    camera = .camera(MapCamera(centerCoordinate: c.cl, distance: cameraDistance))
-                } else {
-                    camera = .userLocation(fallback: .automatic)
-                }
-            } label: {
-                Image(systemName: followVehicle ? "location.fill" : "location")
-                    .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            }
         }
         .padding(.top, 4)
     }
 
     private var pickBanner: some View {
         HStack {
-            Image(systemName: "hand.tap")
-            Text(pickText).font(.subheadline)
+            Image(systemName: "hand.tap.fill").foregroundStyle(Theme.accent)
+            Text(pickText).font(.subheadline.weight(.medium))
             Spacer()
             Button(planner.picking == .waypoint ? "Fertig" : "Abbrechen") { planner.picking = .none }
+                .font(.subheadline.weight(.semibold))
         }
-        .padding(10)
-        .background(.yellow.opacity(0.9), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .glass(in: Capsule())
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     private var pickText: String {
@@ -158,80 +179,118 @@ struct MapScreen: View {
     // MARK: Bottom
 
     private var bottomPanel: some View {
-        VStack(spacing: 10) {
-            if engine.isRunning {
-                LiveHUD()
-            } else {
-                Button {
-                    withAnimation { panelExpanded.toggle() }
-                } label: {
-                    Capsule().fill(.secondary).frame(width: 40, height: 5)
+        GlassGroup {
+            VStack(spacing: 10) {
+                if engine.isRunning {
+                    LiveHUD(message: planner.message)
+                } else {
+                    modeBar
+                    VStack(spacing: 12) {
+                        Button {
+                            withAnimation(.smooth) { panelExpanded.toggle() }
+                        } label: {
+                            Capsule().fill(.secondary.opacity(0.5)).frame(width: 40, height: 5)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(panelExpanded ? "Planung einklappen" : "Planung ausklappen")
+                        if panelExpanded {
+                            if planner.mode == .fixed { fixedSection } else { routeSection }
+                            if let msg = planner.message {
+                                Text(msg).font(.footnote).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, panelExpanded ? 16 : 10)
+                    .glassCard()
                 }
-                .buttonStyle(.plain)
-                if panelExpanded { plannerPanel }
-            }
-            if let msg = planner.message {
-                Text(msg).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
     }
 
-    private var plannerPanel: some View {
-        VStack(spacing: 12) {
-            Picker("Modus", selection: $planner.mode) {
-                ForEach(PlanMode.allCases) { m in
-                    Label(m.title, systemImage: m.systemImage).tag(m)
+    /// Fixed place or a way to travel; the selected one shows its name.
+    private var modeBar: some View {
+        HStack(spacing: 2) {
+            ForEach(PlanMode.allCases) { m in
+                let selected = planner.mode == m
+                Button {
+                    withAnimation(.snappy) {
+                        planner.mode = m
+                        panelExpanded = true
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: m.systemImage)
+                        if selected { Text(m.title).lineLimit(1).fixedSize() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: selected ? nil : .infinity)
+                    .frame(height: 42)
+                    .background {
+                        if selected {
+                            Capsule().fill(Theme.gradient(m.tint))
+                                .matchedGeometryEffect(id: "mode", in: modeSelection)
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: planner.mode) { _, _ in planner.reset() }
-
-            if planner.mode == .fixed {
-                fixedSection
-            } else {
-                routeSection
+                .buttonStyle(.plain)
+                .accessibilityLabel(m.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .padding(5)
+        .glass(in: Capsule())
     }
 
     private var fixedSection: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Image(systemName: "mappin").foregroundStyle(.red)
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                IconBadge(systemImage: "mappin", color: PlanMode.fixed.tint, size: 36)
                 Text(planner.fixedPlace?.name ?? "Tippe auf die Karte oder suche einen Ort")
-                    .lineLimit(2).font(.subheadline)
-                Spacer()
+                    .lineLimit(2).font(.subheadline.weight(.medium))
+                Spacer(minLength: 0)
             }
             Button {
                 if let p = planner.fixedPlace { engine.startFixed(p.coordinate) }
             } label: {
                 Label("Standort setzen", systemImage: "location.fill").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .solidButton(tint: PlanMode.fixed.tint)
             .disabled(planner.fixedPlace == nil || !model.hasPairing)
             if !model.hasPairing { pairingHint }
         }
     }
 
     private var pairingHint: some View {
-        Text("Zuerst im Tab „Verbindung“ dieses iPhone koppeln.")
+        Label("Zuerst im Tab „Verbindung“ dieses iPhone koppeln.", systemImage: "exclamationmark.circle.fill")
             .font(.footnote).foregroundStyle(.orange)
     }
 
     private var routeSection: some View {
-        VStack(spacing: 10) {
-            placeRow(icon: "flag", color: .green, place: planner.start, placeholder: "Start wählen", target: .start)
-            placeRow(icon: "flag.checkered", color: .red, place: planner.destination, placeholder: "Ziel wählen", target: .destination)
+        VStack(spacing: 12) {
+            VStack(spacing: 0) {
+                placeRow(icon: "flag.fill", color: .green, place: planner.start, placeholder: "Start wählen", target: .start)
+                Divider().padding(.leading, 54)
+                placeRow(icon: "flag.checkered", color: .red, place: planner.destination, placeholder: "Ziel wählen", target: .destination)
+            }
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             if planner.mode != .train {
                 HStack {
                     Toggle("Straßen folgen", isOn: $planner.followStreets).font(.subheadline)
                     Button {
                         planner.picking = .waypoint
-                    } label: { Label("Zwischenpunkt", systemImage: "plus.circle") }
+                    } label: { Label("Zwischenpunkt", systemImage: "plus") }
                         .font(.subheadline)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
                 }
                 if !planner.waypoints.isEmpty {
                     HStack {
@@ -259,12 +318,21 @@ struct MapScreen: View {
                     else { Label(planner.mode == .train ? "Züge suchen" : "Route berechnen", systemImage: "point.topleft.down.to.point.bottomright.curvepath").frame(maxWidth: .infinity) }
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .tint(planner.mode.tint)
                 .disabled(planner.busy || planner.start == nil || planner.destination == nil)
 
                 Menu {
                     Button { showGPXImport = true } label: { Label("GPX importieren", systemImage: "square.and.arrow.down") }
                     Button { planner.swap() } label: { Label("Start/Ziel tauschen", systemImage: "arrow.up.arrow.down") }
-                } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 46, height: 46)
+                        .background(.primary.opacity(0.08), in: Circle())
+                }
+                .accessibilityLabel("Weitere Aktionen")
             }
 
             if let plan = planner.preview {
@@ -275,7 +343,7 @@ struct MapScreen: View {
                 } label: {
                     Label("Losfahren", systemImage: "play.fill").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .solidButton(tint: plan.mode.tint)
                 .disabled(!model.hasPairing)
                 if !model.hasPairing { pairingHint }
             }
@@ -283,26 +351,31 @@ struct MapScreen: View {
     }
 
     private func placeRow(icon: String, color: Color, place: Place?, placeholder: String, target: PickTarget) -> some View {
-        HStack {
-            Image(systemName: icon).foregroundStyle(color).frame(width: 22)
+        HStack(spacing: 12) {
+            IconBadge(systemImage: icon, color: color, size: 28)
             Text(place?.name ?? placeholder)
-                .font(.subheadline)
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(place == nil ? Color.secondary : Color.primary)
                 .lineLimit(1)
             Spacer()
             Button { planner.picking = target } label: { Image(systemName: "hand.tap") }
+                .accessibilityLabel("Auf der Karte wählen")
             Button {
                 planner.picking = target
                 showSearch = true
             } label: { Image(systemName: "magnifyingglass") }
+                .accessibilityLabel("Suchen")
             if target == .start, let c = engine.simulated ?? engine.reported.map({ Coordinate($0.coordinate) }) {
                 Button {
                     planner.start = Place(name: "Aktueller Ort", coordinate: c)
                     planner.preview = nil
                 } label: { Image(systemName: "location") }
+                    .accessibilityLabel("Aktuellen Ort nehmen")
             }
         }
         .buttonStyle(.borderless)
+        .padding(.horizontal, 14)
+        .frame(height: 48)
     }
 
     private var speedSlider: some View {
@@ -315,9 +388,11 @@ struct MapScreen: View {
             HStack {
                 Text("Geschwindigkeit").font(.subheadline)
                 Spacer()
-                Text("\(Int(binding.wrappedValue)) km/h").font(.subheadline.monospacedDigit().bold())
+                Text("\(Int(binding.wrappedValue)) km/h")
+                    .font(.system(.headline, design: .rounded).monospacedDigit())
+                    .foregroundStyle(mode.tint)
             }
-            Slider(value: binding, in: mode.speedRangeKmh, step: 1)
+            Slider(value: binding, in: mode.speedRangeKmh, step: 1).tint(mode.tint)
         }
     }
 
@@ -336,9 +411,9 @@ struct MapScreen: View {
                                 Text(c.subtitle).font(.caption2).lineLimit(2)
                             }
                             .frame(width: 190, alignment: .leading)
-                            .padding(8)
-                            .background(planner.preview == c.plan ? Color.purple.opacity(0.25) : Color.secondary.opacity(0.12),
-                                        in: RoundedRectangle(cornerRadius: 10))
+                            .padding(12)
+                            .background(planner.preview == c.plan ? Color.purple.opacity(0.25) : Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -368,10 +443,14 @@ struct VehicleMarker: View {
     let confirmed: Bool
 
     var body: some View {
+        let color = confirmed ? (mode?.tint ?? Theme.accent) : .orange
         ZStack {
-            Circle().fill(confirmed ? Color.blue : Color.orange).frame(width: 34, height: 34)
-                .shadow(radius: 3)
+            Circle().fill(color.opacity(0.22)).frame(width: 60, height: 60)
+            Circle().fill(Theme.gradient(color)).frame(width: 36, height: 36)
+                .overlay(Circle().stroke(.white, lineWidth: 3))
+                .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
             Image(systemName: mode == nil ? "location.fill" : "location.north.fill")
+                .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(.white)
                 .rotationEffect(.degrees(mode == nil ? 0 : course))
         }
@@ -385,12 +464,13 @@ struct PlanSummary: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Label(String(format: "%.1f km", plan.length / 1000), systemImage: "ruler")
+            Label(String(format: "%.1f km", locale: .current, plan.length / 1000), systemImage: "ruler")
             if plan.mode == .train { Label("\(plan.stops.count) Halte", systemImage: "tram") }
             if let d = duration { Label(formatDuration(d), systemImage: "clock") }
             Spacer()
         }
-        .font(.footnote)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.secondary)
         .task(id: "\(plan.name)\(plan.length)\(profile.cruiseKmh)") {
             let p = plan, prof = profile
             let d = await Task.detached(priority: .utility) {
