@@ -36,9 +36,14 @@ jobs:
         run: ./scripts/test-bridge-linux.sh
 
   ipa:
-    name: Unsigned IPA
-    # macos-26: newest runner image (macos-14 is retired, macos-15 queues at times).
-    runs-on: macos-26
+    name: Unsigned IPA (${{ matrix.os }})
+    # macOS runners queue at times; build on two images at once and take
+    # whichever is free first (macos-14 is retired).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -98,12 +103,12 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: xcodebuild-log
+          name: xcodebuild-log-${{ matrix.os }}
           path: xcodebuild.log
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RouteSim-unsigned-ipa
+          name: RouteSim-unsigned-ipa-${{ matrix.os }}
           path: RouteSim.ipa
 
       - name: Publish "latest" release
