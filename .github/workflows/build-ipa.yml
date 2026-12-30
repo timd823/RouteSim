@@ -120,7 +120,7 @@ jobs:
           NOTES="Unsignierte IPA, Version $VERSION, Build ${{ github.run_number }} ($(git rev-parse --short HEAD)). Mit SideStore, AltStore, LiveContainer oder Sideloadly installieren."
           if [ "$TAG" = latest ]; then
             gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-            gh release create latest RouteSim.ipa --prerelease --title "RouteSim $VERSION (neuester Build)" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release create latest RouteSim.ipa --latest --title "RouteSim $VERSION" --notes "$NOTES" --target "$GITHUB_SHA"
           else
             gh release create "$TAG" RouteSim.ipa --title "RouteSim $TAG" --notes "$NOTES" || gh release upload "$TAG" RouteSim.ipa --clobber
           fi
