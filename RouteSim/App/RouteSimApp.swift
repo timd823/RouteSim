@@ -15,6 +15,7 @@ final class AppModel: ObservableObject {
     let engine: LocationEngine
     let trips = TripStore()
     let vpn = LocalDevVPN()
+    let network = NetworkWatch()
     @Published private(set) var hasPairing = PairingStore.exists
     /// "Mit diesem iPhone koppeln"
     private(set) lazy var pairing = PairingController(engine: engine) { [weak self] in
@@ -31,6 +32,7 @@ final class AppModel: ObservableObject {
         let s = AppSettings.load()
         settings = s
         engine = LocationEngine(settings: s)
+        network.onChange = { [weak self] in self?.engine.networkChanged(to: $0, first: $1) }
     }
 
     // MARK: - Starting
@@ -91,6 +93,7 @@ struct RouteSimApp: App {
                 .environmentObject(model.engine)
                 .environmentObject(model.trips)
                 .environmentObject(model.vpn)
+                .environmentObject(model.network)
                 .onOpenURL { _ in } // LocalDevVPN's way back; becoming active does the rest
                 .task {
                     PairingLiveActivity.endAll()

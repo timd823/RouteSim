@@ -70,13 +70,16 @@ static int rs_take_err(IdeviceFfiError *e, char *err, size_t err_len, const char
     return code;
 }
 
-/// Quick TCP reachability check. The OS connect timeout can be minutes when the
-/// VPN is off; this fails within `timeout_ms` instead.
-static int rs_probe(const struct sockaddr_in *addr, int timeout_ms, char *err, size_t err_len) {
+static int rs_probe_once(const struct sockaddr_in *addr, const char *tunnel_ip, int timeout_ms,
+                         char *err, size_t err_len) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         rs_write_err(err, err_len, "network", strerror(errno));
         return -1;
+    }
+    if (tunnel_ip != NULL && !rs_net_bind(fd, tunnel_ip)) {
+        close(fd);
+        return -4;
     }
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -114,6 +117,25 @@ static int rs_probe(const struct sockaddr_in *addr, int timeout_ms, char *err, s
     }
     close(fd);
     return 0;
+}
+
+/// Quick TCP reachability check. The OS connect timeout can be minutes when the
+/// VPN is off; this fails within `timeout_ms` instead. Like the tunnel itself it tries the
+/// VPN interface first and then the normal routing.
+static int rs_probe(const struct sockaddr_in *addr, const char *ip, int timeout_ms, char *err,
+                    size_t err_len) {
+    if (rs_probe_once(addr, ip, timeout_ms / 2, err, err_len) == 0) {
+        return 0;
+    }
+    return rs_probe_once(addr, NULL, timeout_ms, err, err_len);
+}
+
+int rs_port_check(const char *ip, uint16_t port, int through_tunnel, unsigned timeout_ms) {
+    return rs_net_check(ip, port, through_tunnel != 0, timeout_ms);
+}
+
+uint16_t rs_port_find(const char *ip, uint16_t first, uint16_t last, unsigned budget_ms) {
+    return rs_net_find_port(ip, first, last, budget_ms);
 }
 
 int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len) {
@@ -209,7 +231,7 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
     if (rc != 0) {
         return rc;
     }
-    rc = rs_probe(&addr, 4000, err, err_len);
+    rc = rs_probe(&addr, ip, 4000, err, err_len);
     if (rc != 0) {
         rp_pairing_file_free(rp);
         return rc;

@@ -13,6 +13,7 @@ iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über 
 - **Favoriten und Verlauf**: Alles Gestartete landet im Verlauf und lässt sich mit einem Tipp noch einmal starten.
 - **Dynamic Island und Sperrbildschirm** bei Auto- und Zugfahrten: Tempo, nächster Halt, Ankunft, Anhalten und Stopp.
 - **Richtet sich selbst ein**: Ist LocalDevVPN aus, öffnet RouteSim es, es verbindet sich und springt zurück. Fehlt nach einem Neustart das Developer Disk Image, wird es automatisch geladen und gemountet.
+- **Auch ohne WLAN**: RouteSim verbindet sich gezielt über LocalDevVPN und sucht den Port notfalls selbst. Hakt es, zeigt **Verbindung › Verbindung testen**, an welcher Stelle.
 - **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App wird die letzte Sitzung fortgesetzt.
 - **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („Bestätigt“).
 

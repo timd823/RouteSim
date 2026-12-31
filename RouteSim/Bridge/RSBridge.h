@@ -23,6 +23,21 @@ void rs_bridge_init(uint64_t timeout_seconds);
 /// Fallback port of the remotepairing service when Bonjour finds nothing.
 #define RS_RP_DEFAULT_PORT 49152
 
+#define RS_PORT_OK 0
+#define RS_PORT_REFUSED 1
+#define RS_PORT_TIMEOUT 2
+#define RS_PORT_OTHER_SERVICE 3
+#define RS_PORT_FAILED 4
+#define RS_PORT_NO_TUNNEL 5
+
+/// Does the remotepairing service answer at this port? Returns one of RS_PORT_*.
+/// `through_tunnel` != 0 only uses the VPN interface, 0 leaves the way to iOS.
+int rs_port_check(const char *ip, uint16_t port, int through_tunnel, unsigned timeout_ms);
+
+/// Searches first...last for the remotepairing service, for when Bonjour does not know it.
+/// Returns 0 when it was not found within `budget_ms`.
+uint16_t rs_port_find(const char *ip, uint16_t first, uint16_t last, unsigned budget_ms);
+
 /// Parses the result of rs_pair_host_run (a RemotePairing property list) with idevice
 /// without connecting. 0 = accepted.
 int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size_t err_len);

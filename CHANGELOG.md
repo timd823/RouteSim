@@ -6,6 +6,21 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 - Ideen: Fußweg zum Bahnhof mitsimulieren, Abfahrtszeit für Züge selbst wählen
 
+## 1.3.0
+
+**Mobile Daten**
+
+- RouteSim verbindet sich jetzt gezielt über LocalDevVPN. Ohne WLAN konnte iOS die Verbindung sonst über das Mobilfunknetz schicken, wo sie ins Leere läuft.
+- Der Port des iPhone-Dienstes wird gemerkt und notfalls auf dem iPhone selbst gesucht. Bisher ging das nur per Bonjour, und das ist auf WLAN angewiesen.
+- Wechselt das iPhone zwischen WLAN und mobilen Daten, verbindet sich RouteSim bei Bedarf sofort neu
+- Hinweis, wenn mobile Daten für RouteSim in den iOS-Einstellungen aus sind
+
+**Neu**
+
+- **Verbindung testen** (Tab „Verbindung“) prüft Netz, LocalDevVPN, Port, Kopplung und Disk Image einzeln und sagt, was zu tun ist. Das Ergebnis lässt sich teilen.
+
+Auf einem echten iPhone ohne WLAN ist diese Version noch nicht getestet.
+
 ## 1.2.2
 
 - Bei „Hin und zurück“ sind rote Ampeln auch auf dem Rückweg Ampeln und keine Bahnhöfe

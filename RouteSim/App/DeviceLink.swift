@@ -75,14 +75,16 @@ final class DeviceLink: @unchecked Sendable {
         }
     }
 
-    /// Runs a connecting call with the remotepairing port (blocking Bonjour lookup). After a
+    /// Runs a connecting call with the remotepairing port (blocking lookup). After a
     /// failure the cached port is dropped, so the next attempt looks it up again.
-    static func connecting<T>(manual: UInt16, _ body: (UInt16) throws -> T) throws -> T {
-        let port = RemotePairingPort.resolve(manual: manual)
+    static func connecting<T>(ip: String, manual: UInt16, _ body: (UInt16) throws -> T) throws -> T {
+        let port = RemotePairingPort.resolve(ip: ip, manual: manual)
         do {
-            return try body(port)
+            let result = try body(port)
+            RemotePairingPort.confirm(port)
+            return result
         } catch {
-            RemotePairingPort.invalidate()
+            RemotePairingPort.invalidate(failed: port)
             throw error
         }
     }
@@ -132,7 +134,7 @@ final class DeviceLink: @unchecked Sendable {
         if session != nil { return }
         var out: OpaquePointer?
         let ip = self.ip
-        try Self.connecting(manual: rpPortOverride) { port in
+        try Self.connecting(ip: ip, manual: rpPortOverride) { port in
             try Self.withPairing(pairing) { p, n in
                 try Self.call { err, len in rs_session_open(ip, port, p, n, &out, err, len) }
             }
@@ -192,7 +194,7 @@ final class DeviceLink: @unchecked Sendable {
             while self?.shouldRunHeartbeat() == true {
                 var hb: OpaquePointer?
                 do {
-                    try Self.connecting(manual: manual) { port in
+                    try Self.connecting(ip: ip, manual: manual) { port in
                         try Self.withPairing(pairing) { p, n in
                             try Self.call { err, len in rs_heartbeat_open(ip, port, p, n, &hb, err, len) }
                         }
@@ -239,7 +241,7 @@ final class DeviceLink: @unchecked Sendable {
     static func ddiMounted(ip: String, pairing: Data, rpPortOverride: UInt16 = 0) throws -> Bool {
         rs_bridge_init(10)
         var mounted: Int32 = 0
-        try connecting(manual: rpPortOverride) { port in
+        try connecting(ip: ip, manual: rpPortOverride) { port in
             try withPairing(pairing) { p, n in
                 try call { err, len in rs_ddi_status(ip, port, p, n, &mounted, err, len) }
             }
@@ -251,7 +253,7 @@ final class DeviceLink: @unchecked Sendable {
                          image: Data, trustCache: Data, manifest: Data) throws {
         rs_bridge_init(60)
         defer { rs_bridge_init(10) }
-        try connecting(manual: rpPortOverride) { port in
+        try connecting(ip: ip, manual: rpPortOverride) { port in
             try withPairing(pairing) { p, n in
                 try withPairing(image) { ip_, iN in
                     try withPairing(trustCache) { tp, tN in

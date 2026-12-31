@@ -35,6 +35,8 @@ jobs:
           key: idevice-native-${{ hashFiles('scripts/build-idevice.sh', 'scripts/test-bridge-linux.sh', 'native/*.rs') }}
       - name: C bridge tests
         run: ./scripts/test-bridge-linux.sh
+      - name: Connection without Wi-Fi
+        run: ./scripts/test-mobile-route.sh
 
   ipa:
     name: Unsigned IPA

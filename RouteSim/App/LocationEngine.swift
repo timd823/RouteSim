@@ -402,9 +402,18 @@ final class LocationEngine: ObservableObject {
         }
     }
 
+    /// Wi-Fi, mobile data or airplane mode changed. A running connection usually survives that
+    /// (it stays inside the iPhone); if it did not, connect again right away.
+    func networkChanged(to network: NetworkWatch.Kind, first: Bool) {
+        append("Netz: \(network.title)")
+        guard !first else { return }
+        RemotePairingPort.reset()
+        if isRunning && connection != .connected { nudge() }
+    }
+
     /// A different pairing is stored now: reconnect with it if a simulation runs.
     func pairingChanged() {
-        RemotePairingPort.invalidate()
+        RemotePairingPort.reset()
         dropLink(reason: "andere Kopplung")
         failures = 0
         nudge()
@@ -423,7 +432,7 @@ final class LocationEngine: ObservableObject {
             }
             if attempt < 3 { await sleep(seconds: 2) }
         }
-        return "Gekoppelt, aber die Verbindung klappt noch nicht: \(lastError ?? "unbekannter Fehler"). Ist LocalDevVPN an? Danach „Status prüfen“ tippen."
+        return "Gekoppelt, aber die Verbindung klappt noch nicht: \(lastError ?? "unbekannter Fehler"). Ist LocalDevVPN an? Danach „Verbindung testen“ tippen."
     }
 
     // MARK: - Loop
@@ -555,7 +564,7 @@ final class LocationEngine: ObservableObject {
                 try await send(target, over: link, timeout: failures == 0 && connection == .connected ? 6 : (vpnOff ? 8 : 30))
                 guard alive() else { break }
                 if connection != .connected {
-                    append("Verbunden mit \(settings.deviceIP)")
+                    append("Verbunden mit \(settings.deviceIP), Port \(RemotePairingPort.lastDescription)")
                     if notifiedLoss { notify(title: "RouteSim wieder verbunden", body: "Der simulierte Standort ist wieder aktiv.") }
                 }
                 connection = .connected

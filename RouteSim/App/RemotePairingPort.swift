@@ -2,52 +2,130 @@ import Foundation
 import Network
 
 /// Finds the port of the iPhone's own `_remotepairing._tcp` service, which RouteSim
-/// connects to. The port changes now and then, so it is
-/// looked up via Bonjour, cached, and looked up again after a failed connection.
-/// Falls back to 49152 when nothing is found.
+/// connects to. The port changes now and then. In this order: the port that worked last time,
+/// Bonjour (needs a network with multicast, so not mobile data), 49152, and finally a search
+/// through all possible ports of this iPhone.
 final class RemotePairingPort: @unchecked Sendable {
     static let fallback: UInt16 = UInt16(RS_RP_DEFAULT_PORT)
+    private static let storeKey = "lastRemotePairingPort"
 
-    private static let cacheLock = NSLock()
+    private static let cacheLock = NSCondition()
     private static var cached: UInt16?
     private static var lastSource = "noch nicht gesucht"
+    /// The remembered port answered, but no connection came of it. Do not insist on it.
+    private static var distrustRemembered = false
+    private static var searching = false
+    private static var nextSearch = Date.distantPast
 
     /// Description of the last choice, for the log ("49153 (Bonjour)").
-    static var lastDescription: String {
+    static var lastDescription: String { locked { lastSource } }
+
+    static var remembered: UInt16? {
+        let port = UserDefaults.standard.integer(forKey: storeKey)
+        return port > 0 ? UInt16(exactly: port) : nil
+    }
+
+    private static func locked<T>(_ body: () -> T) -> T {
         cacheLock.lock(); defer { cacheLock.unlock() }
-        return lastSource
+        return body()
     }
 
     /// Blocking; call from a background queue. `manual` > 0 wins.
-    static func resolve(manual: UInt16, timeout: TimeInterval = 4) -> UInt16 {
+    static func resolve(ip: String, manual: UInt16, timeout: TimeInterval = 4) -> UInt16 {
         if manual > 0 {
             record(manual, "manuell", cache: false)
             return manual
         }
-        cacheLock.lock()
-        if let c = cached { cacheLock.unlock(); return c }
-        cacheLock.unlock()
+        if let port = locked({ cached }) { return port }
 
-        let worker = RemotePairingPort()
-        let port = worker.discover(timeout: timeout)
-        if let port {
+        let old = remembered
+        if let old, !locked({ distrustRemembered }), answers(ip: ip, port: old) {
+            record(old, "wie zuletzt", cache: true)
+            return old
+        }
+        if let port = RemotePairingPort().discover(timeout: timeout) {
             record(port, "Bonjour", cache: true)
             return port
         }
-        record(fallback, "Standard", cache: false)
-        return fallback
+        if answers(ip: ip, port: fallback) {
+            record(fallback, "Standard", cache: true)
+            return fallback
+        }
+        if let port = search(ip: ip, wait: 10) {
+            record(port, "Suche", cache: true)
+            return port
+        }
+        record(old ?? fallback, "nicht gefunden", cache: false)
+        return old ?? fallback
+    }
+
+    /// A connection over this port works: remember it for when Bonjour finds nothing.
+    static func confirm(_ port: UInt16) {
+        locked { distrustRemembered = false }
+        if remembered != port { UserDefaults.standard.set(Int(port), forKey: storeKey) }
     }
 
     /// Forget the cached port so the next connection looks it up again.
-    static func invalidate() {
-        cacheLock.lock(); cached = nil; cacheLock.unlock()
+    static func invalidate(failed port: UInt16? = nil) {
+        locked {
+            cached = nil
+            if let port, port == remembered { distrustRemembered = true }
+        }
+    }
+
+    /// Another network or a fresh start: look everywhere again.
+    static func reset() {
+        locked {
+            cached = nil
+            distrustRemembered = false
+            nextSearch = .distantPast
+        }
     }
 
     private static func record(_ port: UInt16, _ source: String, cache: Bool) {
+        locked {
+            if cache { cached = port }
+            lastSource = "\(port) (\(source))"
+        }
+    }
+
+    // MARK: - Without Bonjour
+
+    /// The connection code goes through the tunnel first and then the normal way, so ask both.
+    private static func answers(ip: String, port: UInt16) -> Bool {
+        guard rs_port_check(ip, port, 1, 1500) != RS_PORT_OK else { return true }
+        return rs_port_check(ip, port, 0, 1000) == RS_PORT_OK
+    }
+
+    /// Tries the ports services get from iOS (49152 and up) on this iPhone, only through
+    /// LocalDevVPN. Runs on its own, so a caller that gives up does not end the search; its
+    /// result is there for the next attempt.
+    static func search(ip: String, wait: TimeInterval, force: Bool = false) -> UInt16? {
+        guard LocalDevVPN.isResponsible(for: ip), LocalDevVPN.isUp(ip: ip) else { return nil }
         cacheLock.lock()
-        if cache { cached = port }
-        lastSource = "\(port) (\(source))"
-        cacheLock.unlock()
+        defer { cacheLock.unlock() }
+        if !searching {
+            guard force || Date() >= nextSearch else { return nil }
+            searching = true
+            cached = nil
+            Thread.detachNewThread {
+                let port = rs_port_find(ip, 49152, 65535, 45_000)
+                locked {
+                    searching = false
+                    // Without a result there is no point in trying again right away.
+                    nextSearch = Date().addingTimeInterval(60)
+                    if port != 0 { cached = port }
+                    cacheLock.broadcast()
+                }
+            }
+        }
+        let end = Date().addingTimeInterval(wait)
+        while searching, cacheLock.wait(until: end) {}
+        return searching ? nil : cached
+    }
+
+    static func bonjourPort(timeout: TimeInterval = 4) -> UInt16? {
+        RemotePairingPort().discover(timeout: timeout)
     }
 
     // MARK: - Discovery

@@ -20,9 +20,15 @@ if [ ! -d "$WORK/.git" ]; then
 fi
 git -C "$WORK" fetch -q --depth 1 origin "$IDEVICE_REV"
 git -C "$WORK" checkout -q --force FETCH_HEAD
-# RouteSim's own FFI addition (location with speed).
-cp "$ROOT/native/rs_motion.rs" "$WORK/ffi/src/rs_motion.rs"
-echo 'pub mod rs_motion;' >> "$WORK/ffi/src/lib.rs"
+# RouteSim's own FFI additions: location with speed, and connecting through the VPN interface.
+for MODULE in rs_motion rs_net; do
+  cp "$ROOT/native/$MODULE.rs" "$WORK/ffi/src/$MODULE.rs"
+  echo "pub mod $MODULE;" >> "$WORK/ffi/src/lib.rs"
+done
+TUNNEL="$WORK/ffi/src/tunnel_provider.rs"
+sed -i.bak 's/tokio::net::TcpStream::connect(/crate::rs_net::connect(/' "$TUNNEL"
+rm -f "$TUNNEL.bak"
+grep -q 'crate::rs_net::connect(tunnel_addr)' "$TUNNEL"
 
 cd "$WORK/ffi"
 if [ "$TARGET" = "native" ]; then

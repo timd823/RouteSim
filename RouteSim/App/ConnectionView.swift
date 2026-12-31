@@ -5,6 +5,7 @@ struct ConnectionView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var engine: LocationEngine
     @EnvironmentObject var vpn: LocalDevVPN
+    @EnvironmentObject var network: NetworkWatch
     @State private var ddiStatus: String?
     @State private var busy = false
     @State private var confirmRemove = false
@@ -45,7 +46,10 @@ struct ConnectionView: View {
     }
 
     private var heroText: String {
-        if engine.connection.isProblem { return "Ist LocalDevVPN an? RouteSim versucht es weiter." }
+        if engine.connection.isProblem {
+            return vpn.isOn ? "RouteSim versucht es weiter. „Verbindung testen“ zeigt, woran es liegt."
+                            : "LocalDevVPN ist aus. RouteSim versucht es weiter."
+        }
         if engine.isRunning {
             return engine.connection == .connected ? "Der simulierte Standort ist aktiv." : "Einen Moment…"
         }
@@ -87,6 +91,13 @@ struct ConnectionView: View {
                         .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
                 }
             }
+            statusRow("Netz", network.cellularDenied ? "Mobile Daten aus" : network.kind.title,
+                      ok: network.kind != .offline && network.kind != .unknown,
+                      icon: network.kind == .cellular ? "antenna.radiowaves.left.and.right" : "wifi")
+            if network.cellularDenied {
+                Text("Mobile Daten sind für RouteSim aus: Einstellungen › Mobilfunk › RouteSim einschalten.")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
             statusRow("Disk Image", engine.setup ?? ddiStatus ?? (engine.connection == .connected ? "Gemountet" : "Automatisch"),
                       ok: engine.connection == .connected || ddiStatus == Self.mountedText, icon: "externaldrive.fill")
             if engine.isRunning, let r = engine.reported {
@@ -108,10 +119,7 @@ struct ConnectionView: View {
             }
             .disabled(!PairingController.isSupported)
             if model.hasPairing {
-                Button {
-                    run { await engine.checkDDI().map { $0 ? Self.mountedText : "Nicht gemountet" } ?? "Nicht erreichbar" }
-                } label: { Label("Verbindung prüfen", systemImage: "stethoscope") }
-                .disabled(busy)
+                NavigationLink { ConnectionCheckView() } label: { Label("Verbindung testen", systemImage: "stethoscope") }
                 Button {
                     run { await engine.mountDDI { ddiStatus = $0 } ? Self.mountedText : "Fehlgeschlagen" }
                 } label: { Label("Disk Image jetzt mounten", systemImage: "externaldrive.badge.plus") }

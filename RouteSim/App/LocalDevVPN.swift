@@ -47,11 +47,13 @@ final class LocalDevVPN: ObservableObject {
     nonisolated static func isResponsible(for ip: String) -> Bool { ip.hasPrefix("10.") }
 
     /// Looks for a tunnel interface in the network of the device address.
-    nonisolated static func isUp(ip: String) -> Bool {
+    nonisolated static func isUp(ip: String) -> Bool { interface(for: ip) != nil }
+
+    nonisolated static func interface(for ip: String) -> (name: String, address: String)? {
         let network = ip.split(separator: ".").prefix(2)
-        guard network.count == 2 else { return false }
+        guard network.count == 2 else { return nil }
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0 else { return false }
+        guard getifaddrs(&list) == 0 else { return nil }
         defer { freeifaddrs(list) }
         var next = list
         while let entry = next?.pointee {
@@ -62,8 +64,9 @@ final class LocalDevVPN: ObservableObject {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            if String(cString: host).split(separator: ".").prefix(2) == network { return true }
+            let own = String(cString: host)
+            if own.split(separator: ".").prefix(2) == network { return (String(cString: entry.ifa_name), own) }
         }
-        return false
+        return nil
     }
 }
