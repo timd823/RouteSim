@@ -1,0 +1,10 @@
+	 Executed 5 tests, with 0 failures (0 unexpected) in 581.390 (581.408) seconds
+	 Executed 5 tests, with 0 failures (0 unexpected) in 581.390 (581.415) seconds
+	 Executed 5 tests, with 0 failures (0 unexpected) in 581.390 (581.418) seconds
+objc[8692]: Class UIAccessibilityLoaderWebShared is implemented in both /Library/Developer/CoreSimulator/Volumes/iOS_23F77/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/RuntimeRoot/System/Library/AccessibilityBundles/WebCore.axbundle/WebCore (0x106a80310) and /Library/Developer/CoreSimulator/Volumes/iOS_23F77/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/RuntimeRoot/System/Library/AccessibilityBundles/WebKit.axbundle/WebKit (0x1069e4398). This may cause spurious casting failures and mysterious crashes. One of the duplicates must be removed or renamed.
+Test Case '-[RouteSimUITests.Flows testCar]' passed (135.910 seconds).
+Test Case '-[RouteSimUITests.Flows testFixedAndFavorites]' passed (171.286 seconds).
+Test Case '-[RouteSimUITests.Flows testSettings]' passed (102.017 seconds).
+Test Case '-[RouteSimUITests.Flows testTrain]' passed (141.508 seconds).
+Test Case '-[RouteSimUITests.Flows testVPNMissing]' passed (30.668 seconds).
+Test Case island pause shown after 4.81430196762085 s passed
