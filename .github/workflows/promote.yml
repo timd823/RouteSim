@@ -1,7 +1,7 @@
 name: Beta zu Latest machen
 
-# Publishes the tested beta IPA unchanged as "latest". Runs by hand, or when the version in the
-# file LATEST changes on main. Nothing happens unless the beta is exactly that version.
+# Publishes an IPA unchanged as "latest": the tested beta, or an earlier version whose build
+# GitHub still has. Runs when the version in the file LATEST changes on main, or by hand.
 on:
   push:
     branches: [main]
@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   promote:
@@ -20,14 +21,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          TITLE=$(gh release view beta --json name --jq .name)
-          VERSION=$(echo "$TITLE" | sed -n 's/^RouteSim \(.*\) (Beta)$/\1/p')
-          [ -n "$VERSION" ]
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$VERSION" != "$(tr -d '[:space:]' < LATEST)" ]; then
-            echo "Die Beta ist $VERSION, nicht $(cat LATEST)"; exit 1
+          WANTED=$(tr -d '[:space:]' < LATEST 2>/dev/null || true)
+          BETA=$(gh release view beta --json name --jq .name | sed -n 's/^RouteSim \(.*\) (Beta)$/\1/p')
+          if [ "$GITHUB_EVENT_NAME" != push ]; then WANTED=$BETA; fi
+          [ -n "$WANTED" ]
+          if [ "$WANTED" = "$BETA" ]; then
+            gh release download beta --pattern RouteSim.ipa
+            COMMIT=$(gh api "repos/$GH_REPO/git/ref/tags/beta" --jq .object.sha)
+          else
+            # The newest successful build of that version.
+            for LINE in $(gh api "repos/$GH_REPO/actions/workflows/build-ipa.yml/runs?branch=main&status=success&per_page=50" --jq '.workflow_runs[]|"\(.id):\(.head_sha)"'); do
+              COMMIT=${LINE#*:}
+              VERSION=$(gh api "repos/$GH_REPO/contents/project.yml?ref=$COMMIT" --jq .content | base64 -d | sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p')
+              if [ "$VERSION" = "$WANTED" ] && gh run download "${LINE%%:*}" -n RouteSim-unsigned-ipa; then break; fi
+            done
           fi
-          gh release download beta --pattern RouteSim.ipa
-          COMMIT=$(gh api "repos/$GH_REPO/git/ref/tags/beta" --jq .object.sha)
-          gh release view beta --json body --jq .body > notes.md
+          [ -f RouteSim.ipa ] || { echo "Keine IPA von $WANTED gefunden"; exit 1; }
+          unzip -p RouteSim.ipa Payload/RouteSim.app/Info.plist > info.plist
+          [ "$(python3 -c 'import plistlib; print(plistlib.load(open("info.plist","rb"))["CFBundleShortVersionString"])')" = "$WANTED" ]
+          { echo "## Was ist neu in $WANTED"; awk -v h="## $WANTED" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md; } > notes.md
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest RouteSim.ipa --latest --title "RouteSim $VERSION" --notes-file notes.md --target "$COMMIT"
+          gh release create latest RouteSim.ipa --latest --title "RouteSim $WANTED" --notes-file notes.md --target "$COMMIT"
