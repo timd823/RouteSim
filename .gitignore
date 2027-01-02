@@ -1,0 +1,10 @@
+.DS_Store
+/.build-idevice/
+/Vendor/
+/build/
+/RouteSim.xcodeproj/
+/Payload/
+*.ipa
+Packages/RouteSimCore/.build/
+Packages/RouteSimCore/.swiftpm/
+xcuserdata/

@@ -1,0 +1,202 @@
+name: Standort-Test (Simulation)
+
+# Checks that the simulated location neither goes away nor jumps when going from a fixed place
+# by bike or by train: at high speed, with lost connections, in the background, with the app
+# closed and over mobile data. About 10 minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minuten im Hintergrund (1.5 = schneller Test, 60 = lange Fahrt)
+        default: "1.5"
+  push:
+    branches: [design-preview-3]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: simulation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  time-lapse:
+    name: Fahrten berechnen (ohne App)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Needs no app: only the calculation of the drives, for many days.
+      - name: Days of driving in a few minutes
+        run: |
+          set -o pipefail
+          docker run --rm -e SOAK=1 -v "$PWD/Packages/RouteSimCore":/pkg -w /pkg swift:6.1 \
+            swift test -c release -Xswiftc -enable-testing --build-path /tmp/build --filter 'SoakTests|ReliabilityTests' 2>&1 | tee soak.txt
+          { echo '# Fahrten berechnen (ohne App)'; echo '```'; grep -E "SOAK|failed|Executed" soak.txt | tail -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: App bauen
+    runs-on: macos-26
+    timeout-minutes: 20
+    env: { NAME: App bauen, SELF: App bauen }
+    steps: &build
+      - &free
+        name: Has another runner already begun?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The earlier one wins; at the same second the one that is no replacement.
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '
+            [.jobs[] | select(.name | startswith(env.NAME))
+              | select(.status != "queued" and .conclusion != "cancelled" and .conclusion != "skipped")]
+            | sort_by(.started_at, .name) | .[0].name // env.SELF' > first.txt
+          cat first.txt
+          if [ "$(cat first.txt)" != "$SELF" ]; then echo "SKIP=1" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+      # The test can be repeated without building again.
+      - uses: actions/cache@v4
+        if: env.SKIP != '1'
+        id: app
+        with:
+          path: build/Build/Products
+          key: simulation-app-both-${{ hashFiles('RouteSim/**', 'RouteSimWidget/**', 'Packages/**', 'Tests/Simulation/*.swift', 'Tests/Simulation/*.c', '*.yml') }}
+      - name: Build
+        if: env.SKIP != '1' && steps.app.outputs.cache-hit != 'true'
+        run: ./scripts/build-simulation.sh
+      - run: tar -czf app.tgz build/Build/Products
+        if: env.SKIP != '1'
+      - uses: actions/upload-artifact@v4
+        if: env.SKIP != '1'
+        with:
+          name: app
+          path: app.tgz
+          compression-level: 0
+          retention-days: 1
+
+  iphone:
+    name: ${{ matrix.name }}
+    # If there is none, "spare" steps in.
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { test: testTrain, name: "Fester Ort → Zug" }
+    env:
+      FOLDER: ${{ github.workspace }}/result
+      NAME: ${{ matrix.name }}
+      SELF: ${{ matrix.name }}
+    steps: &iphone
+      - *free
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+      - name: Start the iPhone
+        if: env.SKIP != '1'
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          UDID=$(xcrun simctl list devices available | grep -E "iPhone 1[67] Pro \(" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          date +%T; xcrun simctl bootstatus "$UDID" -b | tail -1; date +%T
+      # The iPhone starts while the app is still being built.
+      - name: Wait for the app and install it
+        if: env.SKIP != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN=repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          for i in $(seq 1 90); do
+            gh run download ${{ github.run_id }} -R ${{ github.repository }} -n app 2>/dev/null && break
+            # Nobody has a runner for it yet? Then build it here, without waiting.
+            if [ "$i" -ge 3 ] && [ -z "$(gh api "$RUN/jobs?per_page=100" --jq '.jobs[]|select((.name|startswith("App bauen")) and .status!="queued" and .conclusion!="skipped" and .conclusion!="cancelled")|.name')" ]; then
+              echo "Kein Runner für den Bau, baue selbst"; ./scripts/build-simulation.sh "$(uname -m)"; break
+            fi
+            STATE=$(gh api "$RUN/jobs?per_page=100" --jq '[.jobs[]|select(.name|startswith("App bauen"))|.conclusion // "open"]|join(" ")')
+            case "$STATE" in *failure*) echo "Der Bau ist fehlgeschlagen"; exit 1;; esac
+            sleep 8
+          done
+          if [ -f app.tgz ]; then tar -xzf app.tgz; fi
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/RouteSim.app
+          xcrun simctl privacy "$UDID" grant location-always com.routesim.app
+          # The first location takes long on a fresh iPhone.
+          xcrun simctl location "$UDID" set 52.5219,13.4132
+      - name: Test
+        if: env.SKIP != '1'
+        run: |
+          mkdir -p "$FOLDER"
+          python3 Tests/Simulation/fake_iphone.py serve "$UDID" "$FOLDER" > "$FOLDER/phone.log" 2>&1 &
+          export TEST_RUNNER_TEST_FOLDER="$FOLDER" TEST_RUNNER_BACKGROUND_MINUTES="${{ inputs.minutes || '1.5' }}"
+          attempt() {
+            xcodebuild test-without-building -xctestrun "$(ls build/Build/Products/*.xctestrun | head -1)" -destination "id=$UDID" \
+              -only-testing:SimulationTests/SimulationTests/${{ matrix.test }} -parallel-testing-enabled NO > "$FOLDER/test.log" 2>&1
+          }
+          OK=1
+          attempt || OK=0
+          # A slow machine may not even get the test started. That says nothing about the app.
+          if [ "$OK" = 0 ] && grep -qE "before establishing connection|failed to initialize for UI testing" "$FOLDER/test.log"; then
+            echo "Der Test ist nicht gestartet, noch einmal"; cp "$FOLDER/test.log" "$FOLDER/test-not-started.log"
+            OK=1; attempt || OK=0
+          fi
+          grep -E "error:|Test Case.*(passed|failed)|Executed|crash" "$FOLDER/test.log" | sed "s|$PWD/||" | sort -u | tee "$FOLDER/errors.txt" || true
+          DATA=$(xcrun simctl get_app_container "$UDID" com.routesim.app data)
+          cp "$DATA/Library/Application Support/protokoll.txt" "$FOLDER/" || true
+          cp ~/Library/Logs/DiagnosticReports/RouteSim* "$FOLDER/" 2>/dev/null && { echo "Die App ist abgestürzt"; OK=0; } || true
+          python3 Tests/Simulation/fake_iphone.py report "$FOLDER" > "$FOLDER/report.md" || OK=0
+          cat "$FOLDER/report.md"
+          { echo "# ${{ matrix.name }}"; cat "$FOLDER/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$OK" = 1 ]
+      - uses: actions/upload-artifact@v4
+        if: '!cancelled() && env.SKIP != ''1'''
+        with:
+          name: ${{ matrix.test }}
+          path: result
+
+  # No runner after 45 seconds? Then the same on another kind, without waiting.
+  # Whichever begins first does the work, the other one skips it.
+  spare:
+    name: Ersatz-Runner suchen
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+      tests: ${{ steps.look.outputs.tests }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 45
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '[.jobs[]|select(.status=="queued")|.name]' > waiting.json
+          cat waiting.json
+          echo "build=$(jq 'index("App bauen") != null' waiting.json)" >> "$GITHUB_OUTPUT"
+          # The previous macOS. Not Intel: too slow there, the test often does not even start.
+          echo "tests=$(jq -c '. as $w | [
+            { test: "testTrain", name: "Fester Ort → Zug" },
+          ] | map(select(.name as $n | $w | index($n) != null) | . + { runner: "macos-15" })' waiting.json)" >> "$GITHUB_OUTPUT"
+
+  build-spare:
+    name: App bauen (Ersatz)
+    needs: spare
+    if: needs.spare.outputs.build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    env: { NAME: App bauen, SELF: App bauen (Ersatz) }
+    steps: *build
+
+  iphone-spare:
+    name: ${{ matrix.name }} (Ersatz)
+    needs: spare
+    if: needs.spare.outputs.tests != '[]'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.spare.outputs.tests) }}
+    env:
+      FOLDER: ${{ github.workspace }}/result
+      NAME: ${{ matrix.name }}
+      SELF: ${{ matrix.name }} (Ersatz)
+    steps: *iphone
