@@ -1,0 +1,86 @@
+diff -ru a/src/adapter.rs b/src/adapter.rs
+--- a/src/adapter.rs	2027-01-02 15:18:56.973119201 +0000
++++ b/src/adapter.rs	2027-01-02 15:18:56.990926497 +0000
+@@ -39,7 +39,10 @@
+ }
+ 
+ /// Maximum number of retransmission attempts before a connection is killed.
+-const MAX_RETRIES: u32 = 5;
++///
++/// RouteSim: 30 instead of 5. The transport below is reliable itself, so silence only means
++/// that it stalls (e.g. another network); five tries gave up after 13 seconds.
++const MAX_RETRIES: u32 = 30;
+ 
+ /// Initial retransmission timeout in milliseconds. Doubles on each retry.
+ const INITIAL_RTO_MS: u64 = 200;
+@@ -261,7 +264,8 @@
+                         return Err(std::io::Error::new(e, "failed to connect"));
+                     }
+                     ConnectionStatus::WaitingForSyn => {
+-                        if start.elapsed() > std::time::Duration::from_secs(10) {
++                        // RouteSim: 3 s instead of 10, because nothing else moves meanwhile.
++                        if start.elapsed() > std::time::Duration::from_secs(3) {
+                             self.states.remove(&host_port);
+                             return Err(std::io::Error::new(ErrorKind::TimedOut, "SYN timed out"));
+                         }
+@@ -831,6 +835,28 @@
+             }
+         }
+ 
++        if !self.states.contains_key(&res.destination_port) && !res.flags.rst {
++            // RouteSim: already closed on this side. Say so, or the peer keeps the connection
++            // and sends its end again and again.
++            let tcp = TcpPacket::create(
++                self.host_ip,
++                self.peer_ip,
++                res.destination_port,
++                res.source_port,
++                res.acknowledgment_number,
++                0,
++                TcpFlags {
++                    rst: true,
++                    ..Default::default()
++                },
++                0,
++                &[],
++                &[],
++            );
++            let ip = self.ip_wrap(&tcp);
++            self.send_packet(ip).await?;
++        }
++
+         if let Some(hp) = ack_me {
+             self.ack(hp).await?;
+         }
+diff -ru a/src/handle.rs b/src/handle.rs
+--- a/src/handle.rs	2027-01-02 15:18:56.973183044 +0000
++++ b/src/handle.rs	2027-01-02 15:18:56.991225595 +0000
+@@ -161,15 +161,27 @@
+                         match msg {
+                             Some(m) => match m {
+                                 HandleMessage::ConnectToPort { target, res } => {
++                                    // RouteSim: nobody waits for it any more.
++                                    if res.is_closed() {
++                                        continue;
++                                    }
++                                    let mut opened = None;
+                                     let connect_response = match adapter.connect(target).await {
+                                         Ok(c) => {
+                                             let (ptx, prx) = mpsc::unbounded_channel();
+                                             handles.insert(c, ptx);
++                                            opened = Some(c);
+                                             Ok((c, prx))
+                                         }
+                                         Err(e) => Err(e),
+                                     };
+-                                    res.send(connect_response).ok();
++                                    // RouteSim: the caller gave up meanwhile; do not leave it open.
++                                    if res.send(connect_response).is_err()
++                                        && let Some(c) = opened
++                                    {
++                                        handles.remove(&c);
++                                        adapter.close(c).await.ok();
++                                    }
+                                 }
+                                 HandleMessage::Close { host_port } => {
+                                     handles.remove(&host_port);

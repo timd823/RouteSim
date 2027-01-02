@@ -1,0 +1,33 @@
+# The app for the test in the iOS simulator: same code, but with a stand-in for the iPhone's
+# services. Used by .github/workflows/simulation.yml.
+include:
+  - project.yml
+targets:
+  RouteSim:
+    sources:REPLACE:
+      - path: RouteSim
+        excludes: [Bridge/RSBridge.c]
+      - path: Tests/Simulation/FakeBridge.c
+    settings:
+      base:
+        OTHER_LDFLAGS: ""
+  SimulationTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/Simulation
+        includes: ["*.swift"]
+    dependencies:
+      - target: RouteSim
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.routesim.simulationtests
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: YES
+        CODE_SIGNING_REQUIRED: NO
+schemes:
+  RouteSim:
+    test:
+      targets: [SimulationTests]
