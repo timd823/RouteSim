@@ -40,5 +40,12 @@ jobs:
           unzip -p RouteSim.ipa Payload/RouteSim.app/Info.plist > info.plist
           [ "$(python3 -c 'import plistlib; print(plistlib.load(open("info.plist","rb"))["CFBundleShortVersionString"])')" = "$WANTED" ]
           { echo "## Was ist neu in $WANTED"; awk -v h="## $WANTED" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md; } > notes.md
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest RouteSim.ipa --latest --title "RouteSim $WANTED" --notes-file notes.md --target "$COMMIT"
+          { echo; echo "---"; echo "Gebaut aus Commit $COMMIT."; } >> notes.md
+          # Never delete first: if something fails, the old one has to stay.
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest RouteSim.ipa --clobber
+            gh release edit latest --latest --title "RouteSim $WANTED" --notes-file notes.md
+          else
+            # GitHub refuses a tag on an older commit with other workflows.
+            gh release create latest RouteSim.ipa --latest --title "RouteSim $WANTED" --notes-file notes.md --target "$GITHUB_SHA"
+          fi
