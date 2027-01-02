@@ -27,6 +27,12 @@ final class NetworkWatch: ObservableObject {
     private let monitor = NWPathMonitor()
 
     init() {
+        #if targetEnvironment(simulator)
+        if let file = SimulatedPhone.networkFile {
+            follow(file)
+            return
+        }
+        #endif
         monitor.pathUpdateHandler = { [weak self] path in
             let kind: Kind
             if path.status != .satisfied {
@@ -46,6 +52,18 @@ final class NetworkWatch: ObservableObject {
 
     deinit { monitor.cancel() }
 
+    #if targetEnvironment(simulator)
+    private func follow(_ file: String) {
+        Task { [weak self] in
+            while let self {
+                let text = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+                self.update(text.hasPrefix("cellular") ? .cellular : text.hasPrefix("offline") ? .offline : .wifi, denied: false)
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        }
+    }
+    #endif
+
     private func update(_ new: Kind, denied: Bool) {
         if cellularDenied != denied { cellularDenied = denied }
         guard new != kind else { return }
@@ -54,3 +72,15 @@ final class NetworkWatch: ObservableObject {
         onChange?(new, first)
     }
 }
+
+#if targetEnvironment(simulator)
+/// The test in Tests/Simulation runs the app in the iOS simulator against a stand-in for the
+/// iPhone's services. This code is not part of the app on a real iPhone.
+enum SimulatedPhone {
+    /// Contains "wifi", "cellular" or "offline".
+    static let networkFile = ProcessInfo.processInfo.environment["ROUTESIM_TEST_NETWORK"]
+    static var hasVPN: Bool { networkFile != nil }
+    /// How many times faster the clock of the simulation runs.
+    static let timeLapse = ProcessInfo.processInfo.environment["ROUTESIM_TEST_TIMELAPSE"].flatMap(Double.init) ?? 1
+}
+#endif

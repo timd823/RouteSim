@@ -10,6 +10,8 @@ struct ConnectionView: View {
     @State private var busy = false
     @State private var confirmRemove = false
     @State private var showPairing = false
+    @State private var ip = ""
+    @FocusState private var editingIP: Bool
 
     var body: some View {
         NavigationStack {
@@ -81,6 +83,11 @@ struct ConnectionView: View {
     @ViewBuilder
     private var sections: some View {
         if !model.hasPairing { setupSection }
+        if let step = engine.mobileStep {
+            Section { MobileDataCard(step: step) }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+        }
 
         Section("Status") {
             statusRow("Kopplung", model.hasPairing ? "Gekoppelt" : "Fehlt", ok: model.hasPairing, icon: "iphone.radiowaves.left.and.right")
@@ -121,9 +128,19 @@ struct ConnectionView: View {
             if model.hasPairing {
                 NavigationLink { ConnectionCheckView() } label: { Label("Verbindung testen", systemImage: "stethoscope") }
                 Button {
+                    ddiStatus = "Prüfe…"
                     run { await engine.mountDDI { ddiStatus = $0 } ? Self.mountedText : "Fehlgeschlagen" }
                 } label: { Label("Disk Image jetzt mounten", systemImage: "externaldrive.badge.plus") }
                 .disabled(busy)
+                if !engine.isRunning {
+                    Button {
+                        run {
+                            await engine.restoreRealLocation()
+                            return nil
+                        }
+                    } label: { Label("Echten Standort wiederherstellen", systemImage: "location.slash") }
+                    .disabled(busy)
+                }
                 Button(role: .destructive) { confirmRemove = true } label: { Label("Kopplung löschen", systemImage: "trash") }
                     .confirmationDialog("Kopplung wirklich löschen?", isPresented: $confirmRemove, titleVisibility: .visible) {
                         Button("Löschen", role: .destructive) { model.removePairing() }
@@ -139,7 +156,13 @@ struct ConnectionView: View {
 
         Section {
             DisclosureGroup("Netzwerk") {
-                TextField("Geräte-IP", text: $model.settings.deviceIP)
+                // Takes effect when the input is finished, not with every key.
+                TextField("Geräte-IP", text: $ip)
+                    .focused($editingIP)
+                    .onSubmit(saveIP)
+                    .onChange(of: editingIP) { _, editing in if !editing { saveIP() } }
+                    .onAppear { ip = model.settings.deviceIP }
+                    .onDisappear(perform: saveIP)
                     .keyboardType(.numbersAndPunctuation)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -170,13 +193,23 @@ struct ConnectionView: View {
         }
     }
 
+    private func saveIP() {
+        let new = ip.trimmingCharacters(in: .whitespaces)
+        var address = in_addr()
+        guard inet_pton(AF_INET, new, &address) == 1 else {
+            ip = model.settings.deviceIP
+            return
+        }
+        if new != model.settings.deviceIP { model.settings.deviceIP = new }
+    }
+
     private static let mountedText = "Gemountet"
 
-    private func run(_ work: @escaping () async -> String) {
+    /// The result is the state of the disk image, nil when the work has nothing to do with it.
+    private func run(_ work: @escaping () async -> String?) {
         busy = true
-        ddiStatus = "Prüfe…"
         Task {
-            ddiStatus = await work()
+            if let status = await work() { ddiStatus = status }
             busy = false
         }
     }

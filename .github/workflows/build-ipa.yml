@@ -32,7 +32,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .build-idevice/target
-          key: idevice-native-${{ hashFiles('scripts/build-idevice.sh', 'scripts/test-bridge-linux.sh', 'native/*.rs') }}
+          key: idevice-native-${{ hashFiles('scripts/build-idevice.sh', 'scripts/test-bridge-linux.sh', 'native/**') }}
       - name: C bridge tests
         run: ./scripts/test-bridge-linux.sh
       - name: Connection without Wi-Fi
@@ -57,7 +57,7 @@ jobs:
         id: idevice-cache
         with:
           path: Vendor/idevice
-          key: idevice-ios-${{ hashFiles('scripts/build-idevice.sh', 'native/*.rs') }}
+          key: idevice-ios-${{ hashFiles('scripts/build-idevice.sh', 'native/**') }}
 
       - uses: dtolnay/rust-toolchain@stable
         if: steps.idevice-cache.outputs.cache-hit != 'true'

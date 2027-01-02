@@ -25,10 +25,13 @@ public struct SavedTrip: Codable, Equatable, Identifiable, Sendable {
     public var plan: RoutePlan?
     public var lastUsed: Date
     public var favorite: Bool
+    /// The way itself comes from a file (GPX) and not from a route search. Optional so that
+    /// trips saved by older versions still load.
+    public var track: Bool?
 
     public init(id: UUID = UUID(), name: String, mode: TravelMode?, start: SavedPlace?, destination: SavedPlace,
                 waypoints: [SavedPlace] = [], followStreets: Bool = true, plan: RoutePlan? = nil,
-                lastUsed: Date = Date(), favorite: Bool = false) {
+                lastUsed: Date = Date(), favorite: Bool = false, track: Bool? = nil) {
         self.id = id
         self.name = name
         self.mode = mode
@@ -39,6 +42,7 @@ public struct SavedTrip: Codable, Equatable, Identifiable, Sendable {
         self.plan = plan
         self.lastUsed = lastUsed
         self.favorite = favorite
+        self.track = track
     }
 
     /// The same trip, whatever it is called and whenever it was used.
@@ -49,6 +53,9 @@ public struct SavedTrip: Codable, Equatable, Identifiable, Sendable {
         }
         guard mode == o.mode, near(destination, o.destination) else { return false }
         guard let mode else { return true }
+        guard (track ?? false) == (o.track ?? false) else { return false }
+        // Two different tracks can begin and end at the same places.
+        if track == true, abs((plan?.length ?? 0) - (o.plan?.length ?? 0)) > 1 { return false }
         return near(start, o.start) && waypoints.count == o.waypoints.count
             && zip(waypoints, o.waypoints).allSatisfy { near($0, $1) }
             && (mode != .train || plan?.name == o.plan?.name)

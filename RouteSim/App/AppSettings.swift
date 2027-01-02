@@ -1,5 +1,6 @@
 import Foundation
 import RouteSimCore
+import UIKit
 
 /// User settings, persisted as JSON in UserDefaults.
 struct AppSettings: Codable, Equatable {
@@ -139,6 +140,9 @@ enum PairingStore {
     }
 
     static var exists: Bool { load() != nil }
+    static var fileExists: Bool { FileManager.default.fileExists(atPath: url.path) }
+    /// There is one, but iOS does not hand it out before the first unlock.
+    static var isUnreadable: Bool { fileExists && (try? Data(contentsOf: url)) == nil }
 
     static func save(_ data: Data) throws {
         try validate(data)
@@ -163,7 +167,8 @@ struct SimulationIntent: Codable {
     var kind: Kind
     var fixed: Coordinate?
     var plan: RoutePlan?
-    var progress: Double = 0
+    /// The route that follows after this one (the way to the station comes first).
+    var next: RoutePlan?
 
     private static let key = "routesim.intent.v1"
 
@@ -178,5 +183,63 @@ struct SimulationIntent: Codable {
         }
     }
 
-    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+        Progress.clear()
+    }
+
+    /// Where on the route. On its own, because it changes all the time and the route does not.
+    /// New fields have to be optional: what an older version saved must stay readable.
+    struct Progress: Codable, Equatable {
+        var fraction = 0.0
+        /// Where the iPhone drives to by itself within `coast` seconds after `at`.
+        var end = 0.0
+        var coast = 0.0
+        var at = Date()
+        var returning = false
+        var paused = false
+
+        /// Where the iPhone is standing now.
+        var current: Double {
+            guard coast > 0, end > fraction else { return fraction }
+            return fraction + (end - fraction) * min(1, max(0, Date().timeIntervalSince(at) / coast))
+        }
+
+        private static let key = "routesim.progress.v1"
+
+        static func load() -> Progress {
+            if let p = UserDefaults.standard.data(forKey: key).flatMap({ try? JSONDecoder().decode(Progress.self, from: $0) }) { return p }
+            // Versions before 1.4 kept it together with the route.
+            struct Old: Codable { var progress: Double? }
+            let old = UserDefaults.standard.data(forKey: SimulationIntent.key).flatMap { try? JSONDecoder().decode(Old.self, from: $0) }
+            return Progress(fraction: old?.progress ?? 0)
+        }
+
+        func save() {
+            if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
+        }
+
+        static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    // MARK: Signs of life
+
+    private static let aliveKey = "routesim.alive", clearKey = "routesim.clearNeeded"
+
+    static var lastAlive: Date? {
+        get { UserDefaults.standard.object(forKey: aliveKey) as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: aliveKey) }
+    }
+
+    /// Stopped, but the iPhone has not confirmed yet that the real location is back.
+    static var clearNeeded: Bool {
+        get { UserDefaults.standard.bool(forKey: clearKey) }
+        set { UserDefaults.standard.set(newValue, forKey: clearKey) }
+    }
+
+    /// After a restart of the iPhone nothing stored can be read until it is unlocked once. iOS
+    /// may still start RouteSim in the background; it would then see empty settings.
+    @MainActor static var storageIsLocked: Bool {
+        !UIApplication.shared.isProtectedDataAvailable && PairingStore.isUnreadable
+    }
 }

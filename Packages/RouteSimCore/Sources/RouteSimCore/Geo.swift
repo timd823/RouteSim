@@ -76,7 +76,9 @@ public enum Geo {
         let bc = hypot(pc.x, pc.y)
         let ac = hypot(pc.x - pa.x, pc.y - pa.y)
         let cross = abs(pa.x * pc.y - pa.y * pc.x) // = 2 * triangle area
-        guard cross > 1e-9, ab > 0, bc > 0 else { return .infinity }
+        guard ab > 0, bc > 0 else { return .infinity }
+        // Straight on, or back the way it came.
+        guard cross > 1e-9 else { return pa.x * pc.x + pa.y * pc.y > 0 ? 0 : .infinity }
         return (ab * bc * ac) / (2 * cross)
     }
 }

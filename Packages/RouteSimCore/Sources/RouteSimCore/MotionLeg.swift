@@ -66,7 +66,7 @@ extension MotionSimulator {
         if ahead > 0, s < routeLength {
             points = routeAhead(from: s, to: min(routeLength, s + ahead))
         }
-        if points.count < 2 || Geo.distance(points[0], points[points.count - 1]) < 0.5 {
+        if points.count < 2 || Polyline(points).length < 0.5 {
             // At the very end of a stretch: just keep the direction.
             points = [here, Geo.destination(from: here, bearing: sample.course, distance: 1)]
         }

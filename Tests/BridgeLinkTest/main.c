@@ -176,7 +176,7 @@ int main(void) {
     rc = rs_session_open("10.7.0.1", 0, NULL, 0, &s, err, sizeof err);
     CHECK(rc != 0 && strstr(err, "missing") != NULL, "rejects missing pairing file");
 
-    rc = rs_session_set_location(NULL, 1, 2, err, sizeof err);
+    rc = rs_session_set_location(NULL, 1, 2, 0, err, sizeof err);
     CHECK(rc != 0, "set without session fails");
     rc = rs_session_clear_location(NULL, err, sizeof err);
     CHECK(rc != 0, "clear without session fails");
@@ -184,9 +184,9 @@ int main(void) {
     rs_heartbeat_close(NULL);
 
     int mounted = 5;
-    rc = rs_ddi_status("10.7.0.1", 0, (const uint8_t *)"garbage", 7, &mounted, err, sizeof err);
-    CHECK(rc != 0 && mounted == 0, "ddi status fails cleanly on bad pairing");
-    printf("   -> %s\n", err);
+    rc = rs_session_image_mounted(NULL, &mounted, err, sizeof err);
+    CHECK(rc != 0, "image status without session fails");
+    rs_session_reset_services(NULL);
 
     uint64_t iv = 15;
     rc = rs_heartbeat_tick(NULL, &iv, err, sizeof err);
@@ -213,11 +213,8 @@ int main(void) {
             CHECK(rc != 0 && s == NULL, "rp: unreachable device fails");
             CHECK(took <= 6, "rp: fails within 6 s");
             RSHeartbeat *hb = NULL;
-            rc = rs_heartbeat_open(rphosts[i], 0, bytes, blen, &hb, err, sizeof err);
+            rc = rs_session_heartbeat(s, &hb, err, sizeof err);
             CHECK(rc != 0 && hb == NULL, "rp: heartbeat fails cleanly");
-            int m = 3;
-            rc = rs_ddi_status(rphosts[i], 0, bytes, blen, &m, err, sizeof err);
-            CHECK(rc != 0 && m == 0, "rp: ddi status fails cleanly");
         }
         // A port that accepts but never answers must time out, not hang forever.
         const char *silent = getenv("RS_SILENT_PORT");

@@ -6,8 +6,11 @@
 //! that does not work. This file also finds the port of the remotepairing service without
 //! Bonjour, which needs a network that can do multicast.
 //!
+//! It also opens the tunnel with a time limit and keeps an internal error of the library from
+//! ending the whole app.
+//!
 //! scripts/build-idevice.sh copies this file into the ffi crate and makes the tunnel code use
-//! `connect`.
+//! `connect` and the runtime use `contain`.
 
 use std::{
     ffi::{CStr, c_char, c_int},
@@ -17,14 +20,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use idevice::remote_pairing::{RemotePairingClient, RpPairingSocket};
+use idevice::{
+    IdeviceError, RsdService,
+    heartbeat::HeartbeatClient,
+    mobile_image_mounter::ImageMounter,
+    remote_pairing::{RemotePairingClient, RpPairingSocket},
+};
 use tokio::{
     net::{TcpSocket, TcpStream},
     task::JoinSet,
     time::timeout,
 };
 
-use crate::run_sync_local;
+use crate::{
+    IdeviceFfiError,
+    core_device_proxy::AdapterHandle,
+    ffi_err,
+    heartbeat::HeartbeatClientHandle,
+    rp_pairing_file::RpPairingFileHandle,
+    rsd::RsdHandshakeHandle,
+    run_sync_local,
+    tunnel_provider::{finish_tunnel, write_result},
+};
 
 pub const RS_NET_OK: c_int = 0;
 pub const RS_NET_REFUSED: c_int = 1;
@@ -38,6 +55,18 @@ pub const RS_NET_NO_TUNNEL: c_int = 5;
 const BOUND_TIMEOUT: Duration = Duration::from_secs(3);
 const SCAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// A panic must not cross into C: that ends the app, and with it the simulation. The calling
+/// thread is parked instead. RouteSim gives up on a call that takes too long and opens a new
+/// connection, so this costs one thread.
+pub(crate) fn contain<R>(work: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(_) => loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        },
+    }
+}
 
 /// The tunnel interface whose address is in the same /16 as `target` (10.7.x.x).
 fn tunnel_index(target: Ipv4Addr) -> Option<u32> {
@@ -227,4 +256,184 @@ pub unsafe extern "C" fn rs_net_find_port(
     };
     let budget = Duration::from_millis(budget_ms);
     run_sync_local(async move { scan(ip, first, last, budget).await }).unwrap_or(0)
+}
+
+/// Like tunnel_create_rppairing, but the whole conversation has a time limit, and it never
+/// falls back to pairing anew (which would ask the user for a code).
+///
+/// # Safety
+/// The strings must be NUL-terminated, `pairing_file` a valid handle (it is borrowed), and the
+/// outputs valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_net_tunnel(
+    ip: *const c_char,
+    port: u16,
+    hostname: *const c_char,
+    pairing_file: *mut RpPairingFileHandle,
+    timeout_ms: u64,
+    out_adapter: *mut *mut AdapterHandle,
+    out_handshake: *mut *mut RsdHandshakeHandle,
+) -> *mut IdeviceFfiError {
+    let Some(ip) = parse(ip) else {
+        return ffi_err!(IdeviceError::FfiInvalidArg);
+    };
+    if hostname.is_null()
+        || pairing_file.is_null()
+        || out_adapter.is_null()
+        || out_handshake.is_null()
+    {
+        return ffi_err!(IdeviceError::FfiInvalidArg);
+    }
+    let host = unsafe { CStr::from_ptr(hostname) }.to_string_lossy().into_owned();
+    let pairing = unsafe { &mut (*pairing_file).0 };
+    let addr = SocketAddr::from((ip, port));
+    let result = run_sync_local(async {
+        let opening = async {
+            let stream = connect(addr)
+                .await
+                .map_err(|e| IdeviceError::InternalError(format!("connect: {e}")))?;
+            let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &host);
+            client.attempt_pair_verify().await?;
+            client.validate_pairing(pairing).await?;
+            finish_tunnel(&mut client, addr).await
+        };
+        timeout(Duration::from_millis(timeout_ms), opening)
+            .await
+            .unwrap_or(Err(IdeviceError::Timeout))
+    });
+    match result {
+        Ok((adapter, handshake)) => {
+            write_result(adapter, handshake, out_adapter, out_handshake);
+            std::ptr::null_mut()
+        }
+        Err(e) => ffi_err!(e),
+    }
+}
+
+/// A second pair of handles for the same tunnel, so another thread can use it. Each pair is
+/// freed on its own; the tunnel closes with the last one.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_net_share_tunnel(
+    adapter: *const AdapterHandle,
+    handshake: *const RsdHandshakeHandle,
+    out_adapter: *mut *mut AdapterHandle,
+    out_handshake: *mut *mut RsdHandshakeHandle,
+) {
+    unsafe { write_result((*adapter).0.clone(), (*handshake).0.clone(), out_adapter, out_handshake) }
+}
+
+/// Does the iPhone still answer through this tunnel? A service that refuses counts as an answer.
+///
+/// # Safety
+/// The handles must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_net_tunnel_alive(
+    adapter: *const AdapterHandle,
+    handshake: *const RsdHandshakeHandle,
+    timeout_ms: u64,
+) -> bool {
+    let mut adapter = unsafe { (*adapter).0.clone() };
+    let services = unsafe { &(*handshake).0.services };
+    let Some(port) = services
+        .get("com.apple.mobile.heartbeat.shim.remote")
+        .or_else(|| services.values().next())
+        .map(|s| s.port)
+    else {
+        return false;
+    };
+    run_sync_local(async move {
+        let asking = async {
+            loop {
+                match adapter.connect(port).await {
+                    Ok(_) => return true,
+                    Err(e) => match e.kind() {
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
+                            return true;
+                        }
+                        io::ErrorKind::TimedOut => {}
+                        _ => return false,
+                    },
+                }
+            }
+        };
+        timeout(Duration::from_millis(timeout_ms), asking)
+            .await
+            .unwrap_or(false)
+    })
+}
+
+/// heartbeat_connect_rsd with a time limit.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_net_heartbeat(
+    adapter: *mut AdapterHandle,
+    handshake: *mut RsdHandshakeHandle,
+    timeout_ms: u64,
+    out: *mut *mut HeartbeatClientHandle,
+) -> *mut IdeviceFfiError {
+    let (adapter, handshake) = unsafe { (&mut (*adapter).0, &mut (*handshake).0) };
+    let result = run_sync_local(async move {
+        let connecting = HeartbeatClient::connect_rsd(adapter, handshake);
+        timeout(Duration::from_millis(timeout_ms), connecting)
+            .await
+            .unwrap_or(Err(IdeviceError::Timeout))
+    });
+    match result {
+        Ok(client) => {
+            unsafe { *out = Box::into_raw(Box::new(HeartbeatClientHandle(client))) };
+            std::ptr::null_mut()
+        }
+        Err(e) => ffi_err!(e),
+    }
+}
+
+/// The number of mounted developer disk images, with a time limit.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_net_count_images(
+    adapter: *mut AdapterHandle,
+    handshake: *mut RsdHandshakeHandle,
+    timeout_ms: u64,
+    out: *mut usize,
+) -> *mut IdeviceFfiError {
+    let (adapter, handshake) = unsafe { (&mut (*adapter).0, &mut (*handshake).0) };
+    let result = run_sync_local(async move {
+        let counting = async {
+            let mut mounter = ImageMounter::connect_rsd(adapter, handshake).await?;
+            Ok(mounter.copy_devices().await?.len())
+        };
+        timeout(Duration::from_millis(timeout_ms), counting)
+            .await
+            .unwrap_or(Err(IdeviceError::Timeout))
+    });
+    match result {
+        Ok(count) => {
+            unsafe { *out = count };
+            std::ptr::null_mut()
+        }
+        Err(e) => ffi_err!(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_does_not_end_the_process() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            contain(|| panic!("expected in this test"));
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(contain(|| 7), 7);
+    }
 }

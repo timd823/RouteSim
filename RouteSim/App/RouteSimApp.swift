@@ -33,11 +33,18 @@ final class AppModel: ObservableObject {
         settings = s
         engine = LocationEngine(settings: s)
         network.onChange = { [weak self] in self?.engine.networkChanged(to: $0, first: $1) }
+        // The buttons of the Live Activity can also start the app in the background.
+        DriveControl.togglePause = { [weak self] in self?.engine.braking.toggle() }
+        DriveControl.stop = { [weak self] in await self?.engine.stop() }
     }
 
     // MARK: - Starting
 
+    /// Counts the starts, so that a slow route search does not overtake a newer one.
+    private var starts = 0
+
     func startFixed(_ place: Place) {
+        starts += 1
         trips.change { $0.use(SavedTrip(name: place.name, mode: nil, start: nil, destination: place.saved)) }
         engine.startFixed(place.coordinate)
         turnOnVPN()
@@ -46,7 +53,23 @@ final class AppModel: ObservableObject {
     func startRoute(_ trip: SavedTrip) {
         guard let plan = trip.plan else { return }
         trips.change { $0.use(trip) }
-        engine.startRoute(plan)
+        starts += 1
+        let start = starts
+        // From the current location, but the train leaves somewhere else: go there first.
+        if engine.isRunning, let here = engine.place, let from = trip.start?.coordinate, Geo.distance(here, from) < 60,
+           let first = plan.path.points.first, Geo.distance(here, first) > 40 {
+            Task {
+                let way = await RoutePlanner.approach(from: here, to: first, name: plan.startName ?? "Start")
+                guard start == starts, engine.isRunning else { return }
+                engine.startRoute(way, then: plan)
+            }
+        } else if engine.isRunning, let here = engine.place, let first = plan.path.points.first, Geo.distance(here, first) < 100,
+                  let t = plan.timetable, t.departure < Date() {
+            // That train left while the user was choosing. Getting on halfway would be a jump.
+            engine.startRoute(plan.departing(at: Date()))
+        } else {
+            engine.startRoute(plan)
+        }
         turnOnVPN()
     }
 
@@ -70,21 +93,34 @@ final class AppModel: ObservableObject {
     func becameActive() {
         vpn.refresh(ip: settings.deviceIP)
         let returned = vpn.cameBack()
-        engine.nudge()
+        engine.nudge(restart: returned && vpn.isOn)
         if !returned && engine.isRunning && engine.connection != .connected { turnOnVPN() }
+    }
+}
+
+/// Continues a simulation also when iOS starts the app in the background, without any window.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Started before the first unlock: nothing runs yet and nothing can be read. iOS starts
+        // the app again later, or the user does.
+        if SimulationIntent.storageIsLocked { exit(0) }
+        #if targetEnvironment(simulator)
+        if SimulatedPhone.hasVPN, !PairingStore.fileExists { try? PairingStore.save(Data("test".utf8)) }
+        #endif
+        PairingLiveActivity.endAll()
+        let engine = AppModel.shared.engine
+        engine.resumeIfNeeded()
+        if !engine.isRunning { DriveLiveActivity.endAll() }
+        return true
     }
 }
 
 @main
 struct RouteSimApp: App {
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
     @StateObject private var model = AppModel.shared
     @Environment(\.scenePhase) private var phase
-
-    init() {
-        // The buttons of the Live Activity can also start the app in the background.
-        DriveControl.togglePause = { AppModel.shared.engine.braking.toggle() }
-        DriveControl.stop = { await AppModel.shared.engine.stop() }
-    }
 
     var body: some Scene {
         WindowGroup {
@@ -96,10 +132,7 @@ struct RouteSimApp: App {
                 .environmentObject(model.network)
                 .onOpenURL { _ in } // LocalDevVPN's way back; becoming active does the rest
                 .task {
-                    PairingLiveActivity.endAll()
-                    DriveLiveActivity.endAll()
                     _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-                    model.engine.resumeIfNeeded()
                     if model.engine.isRunning { model.turnOnVPN() }
                 }
         }

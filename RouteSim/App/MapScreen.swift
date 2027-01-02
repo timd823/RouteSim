@@ -30,10 +30,11 @@ struct MapScreen: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            map
+            if mapLoaded { map } else { Color(.systemBackground).ignoresSafeArea() }
             statusBarFade
             VStack(spacing: 10) {
                 topBar
+                notices
                 if planner.picking != .none && !showSearch { pickBanner }
                 Spacer(minLength: 0)
                 bottomPanel
@@ -43,6 +44,8 @@ struct MapScreen: View {
             .padding(.bottom, 10)
             .animation(.smooth(duration: 0.3), value: planner.picking)
             .animation(.smooth(duration: 0.3), value: showSearch)
+            .animation(.smooth(duration: 0.3), value: engine.mobileStep)
+            .animation(.smooth(duration: 0.3), value: engine.clearProblem)
             if let launch {
                 LaunchAnimation(mode: launch.mode, destination: launch.destination) { self.launch = nil }
                     .id(launch.id)
@@ -65,11 +68,11 @@ struct MapScreen: View {
         }
         .sheet(isPresented: $showTrips) {
             TripsSheet { trip in
-                planner.load(trip, settings: model.settings)
+                planner.load(trip, settings: model.settings) { model.roadsLoaded($0) }
                 panelExpanded = true
                 show(trip)
             } onStart: { trip in
-                planner.load(trip, settings: model.settings)
+                planner.load(trip, settings: model.settings) { model.roadsLoaded($0) }
                 show(trip)
                 var trip = trip
                 // Its train has left already: the same journey from the first station, starting now.
@@ -89,9 +92,18 @@ struct MapScreen: View {
         }
         .onChange(of: phase) { _, new in
             if new == .active && showsPlanner { planner.dropDepartedTrain(settings: model.settings) }
+            if new == .active { mapLoaded = true }
         }
+        .task(id: phase) {
+            // Nobody sees the map in the background. Without it the app needs far less memory
+            // and iOS has less reason to end it.
+            guard phase == .background, engine.isRunning else { return }
+            try? await Task.sleep(for: .seconds(20))
+            if !Task.isCancelled { mapLoaded = false }
+        }
+        .sensoryFeedback(.success, trigger: engine.mobileStep) { _, new in new == .switchOn }
         .onChange(of: engine.simulated) { _, new in
-            guard followVehicle, engine.isRunning, !planning, let c = new else { return }
+            guard followVehicle, engine.isRunning, !planning, phase == .active, let c = new else { return }
             withAnimation(.linear(duration: 0.8)) { camera = driveCamera(at: c) }
         }
         .sensoryFeedback(.success, trigger: engine.sample?.phase == .finished) { _, new in new }
@@ -103,6 +115,9 @@ struct MapScreen: View {
     /// The shown route, computed once instead of at every step of the simulation.
     @State private var line: [CLLocationCoordinate2D] = []
     @Environment(\.scenePhase) private var phase
+    @State private var mapLoaded = true
+    @State private var restoring = false
+    @Environment(\.openURL) private var openURL
 
     private var nextTarget: PickTarget {
         if planner.mode == .fixed { return .fixed }
@@ -138,9 +153,9 @@ struct MapScreen: View {
     }
 
     private func continueFromHere() {
-        guard let c = engine.simulated ?? engine.sample?.coordinate else { return }
+        guard let c = engine.place else { return }
         var name = "Mein Standort"
-        if let end = engine.plan?.endName { name = end }
+        if engine.sample?.phase == .finished, let end = engine.destinationName { name = end }
         else if let p = planner.fixedPlace, Geo.distance(p.coordinate, c) < 30 { name = p.name }
         planner.depart(from: Place(name: name, coordinate: c))
         panelExpanded = true
@@ -218,7 +233,7 @@ struct MapScreen: View {
                 guard planner.picking != .none || (showsPlanner && planner.mode == .fixed),
                       let c = proxy.convert(point, from: .local) else { return }
                 if planner.mode == .fixed && planner.picking == .none { planner.picking = .fixed }
-                Task { await planner.place(Coordinate(c)) }
+                planner.place(Coordinate(c))
             }
             .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { _ in if followVehicle { followVehicle = false } })
             .ignoresSafeArea(edges: .top)
@@ -283,6 +298,30 @@ struct MapScreen: View {
                 .glass(in: Circle(), interactive: true)
         }
         .accessibilityLabel(label)
+    }
+
+    /// What the user should do or know right now.
+    @ViewBuilder
+    private var notices: some View {
+        if let step = engine.mobileStep { MobileDataCard(step: step) }
+        if engine.permissionDenied, engine.isRunning {
+            NoticeCard(icon: "location.slash.fill", color: .orange, title: "Ortungsdienste erlauben",
+                       text: "Sonst kann iOS RouteSim im Hintergrund anhalten, und der Standort geht verloren.",
+                       button: "Einstellungen") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+        }
+        if engine.clearProblem, !engine.isRunning {
+            NoticeCard(icon: "location.slash.fill", color: .orange, title: "Echter Standort noch nicht zurück",
+                       text: "Das iPhone hat das Zurücksetzen noch nicht bestätigt.", button: restoring ? nil : "Zurücksetzen") {
+                restoring = true
+                model.turnOnVPN(force: true)
+                Task {
+                    await engine.restoreRealLocation()
+                    restoring = false
+                }
+            }
+        }
     }
 
     private var pickBanner: some View {
@@ -448,7 +487,7 @@ struct MapScreen: View {
                 HStack(spacing: 8) {
                     ForEach(Array(list)) { trip in
                         Button {
-                            planner.load(trip, settings: model.settings)
+                            planner.load(trip, settings: model.settings) { model.roadsLoaded($0) }
                             show(trip)
                         } label: {
                             HStack(spacing: 7) {

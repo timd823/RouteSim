@@ -9,7 +9,8 @@ public struct TravelTimes: Sendable {
 
     public init(plan: RoutePlan, profile: MotionProfile) {
         let steady = { () -> MotionProfile in var p = profile; p.speedVariation = 0; return p }()
-        for (t, x) in MotionSimulator.simulate(plan: plan, profile: steady, dt: 2, maxSeconds: 3 * 24 * 3600) {
+        for (t, x) in MotionSimulator.simulate(plan: plan, profile: steady, dt: min(5, max(2, plan.length / steady.cruise / 50_000)),
+                                                maxSeconds: 30 * 24 * 3600) {
             distance.append(x.distanceTravelled)
             time.append(t)
         }

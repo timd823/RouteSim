@@ -300,7 +300,7 @@ public enum RailRoute {
             .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
         var lastError: Error = RailError.network("kein Server")
         for url in endpoints {
-            var req = URLRequest(url: url, timeoutInterval: 150)
+            var req = URLRequest(url: url, timeoutInterval: 50)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("RouteSim/1.0 (iOS)", forHTTPHeaderField: "User-Agent")

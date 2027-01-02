@@ -1,0 +1,129 @@
+name: Standort-Test (Simulation)
+
+# Checks that the simulated location neither goes away nor jumps when going from a fixed place
+# by bike or by train: at high speed, with lost connections, in the background, with the app
+# closed and over mobile data. About 10 minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minuten im Hintergrund (1.5 = schneller Test, 60 = lange Fahrt)
+        default: "1.5"
+  push:
+    branches: [main]
+    paths-ignore: [LATEST, "**.md"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: simulation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  time-lapse:
+    name: Fahrten berechnen (ohne App)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Needs no app: only the calculation of the drives, for many days.
+      - name: Days of driving in a few minutes
+        run: |
+          set -o pipefail
+          docker run --rm -e SOAK=1 -v "$PWD/Packages/RouteSimCore":/pkg -w /pkg swift:6.1 \
+            swift test -c release -Xswiftc -enable-testing --build-path /tmp/build --filter 'SoakTests|ReliabilityTests' 2>&1 | tee soak.txt
+          { echo '# Fahrten berechnen (ohne App)'; echo '```'; grep -E "SOAK|failed|Executed" soak.txt | tail -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: App bauen
+    # Usually free at once. It can build for the other machines, too.
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The test can be repeated without building again.
+      - uses: actions/cache@v4
+        id: app
+        with:
+          path: build/Build/Products
+          key: simulation-app-${{ hashFiles('RouteSim/**', 'RouteSimWidget/**', 'Packages/**', 'Tests/Simulation/*.swift', 'Tests/Simulation/*.c', '*.yml') }}
+      - name: Build
+        if: steps.app.outputs.cache-hit != 'true'
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          mkdir -p Vendor/idevice/include Vendor/idevice/lib
+          curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q xcodegen.zip -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate --spec simulation.yml
+          xcodebuild -project RouteSim.xcodeproj -scheme RouteSim -configuration Debug \
+            -destination "generic/platform=iOS Simulator" -derivedDataPath build ARCHS=arm64 COMPILER_INDEX_STORE_ENABLE=NO \
+            build-for-testing > build.log 2>&1 || { grep -E "error:" build.log | sort -u; tail -20 build.log; exit 1; }
+          grep -E "\.swift.*warning:" build.log | sed "s|$PWD/||" | sort -u || true
+      - run: tar -czf app.tgz build/Build/Products
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: app.tgz
+          compression-level: 0
+          retention-days: 1
+
+  iphone:
+    name: ${{ matrix.name }}
+    # On the Intel image the simulator takes more than 8 minutes to start, and macos-26 queues for long.
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { test: testBike, name: "Fester Ort → Fahrrad" }
+          - { test: testTrain, name: "Fester Ort → Zug" }
+          - { test: testTimeLapse, name: "Zeitraffer mit der App" }
+    env:
+      FOLDER: ${{ github.workspace }}/result
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the iPhone
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          UDID=$(xcrun simctl list devices available | grep -E "iPhone 1[67] Pro \(" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          date +%T; xcrun simctl bootstatus "$UDID" -b | tail -1; date +%T
+      # The iPhone starts while the app is still being built.
+      - name: Install the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN=repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          for i in $(seq 1 90); do
+            gh run download ${{ github.run_id }} -R ${{ github.repository }} -n app 2>/dev/null && break
+            STATE=$(gh api "$RUN/jobs" --jq '.jobs[]|select(.name=="App bauen")|.conclusion // ""')
+            case "$STATE" in failure|cancelled) echo "Der Bau ist fehlgeschlagen"; exit 1;; esac
+            sleep 8
+          done
+          tar -xzf app.tgz
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/RouteSim.app
+          xcrun simctl privacy "$UDID" grant location-always com.routesim.app
+      - name: Test
+        run: |
+          mkdir -p "$FOLDER"
+          python3 Tests/Simulation/fake_iphone.py serve "$UDID" "$FOLDER" > "$FOLDER/phone.log" 2>&1 &
+          export TEST_RUNNER_TEST_FOLDER="$FOLDER" TEST_RUNNER_BACKGROUND_MINUTES="${{ inputs.minutes || '1.5' }}"
+          OK=1
+          xcodebuild test-without-building -xctestrun "$(ls build/Build/Products/*.xctestrun | head -1)" -destination "id=$UDID" \
+            -only-testing:SimulationTests/SimulationTests/${{ matrix.test }} -parallel-testing-enabled NO > "$FOLDER/test.log" 2>&1 || OK=0
+          grep -E "error:|Test Case.*(passed|failed)|Executed|crash" "$FOLDER/test.log" | sed "s|$PWD/||" | sort -u | tee "$FOLDER/errors.txt" || true
+          DATA=$(xcrun simctl get_app_container "$UDID" com.routesim.app data)
+          cp "$DATA/Library/Application Support/protokoll.txt" "$FOLDER/" || true
+          cp ~/Library/Logs/DiagnosticReports/RouteSim* "$FOLDER/" 2>/dev/null && { echo "Die App ist abgestürzt"; OK=0; } || true
+          python3 Tests/Simulation/fake_iphone.py report "$FOLDER" > "$FOLDER/report.md" || OK=0
+          cat "$FOLDER/report.md"
+          { echo "# ${{ matrix.name }}"; cat "$FOLDER/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$OK" = 1 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.test }}
+          path: result

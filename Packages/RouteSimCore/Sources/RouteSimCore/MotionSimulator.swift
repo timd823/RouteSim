@@ -168,15 +168,38 @@ public final class MotionSimulator {
         }
     }
 
-    /// Jumps to a fraction (0...1) of the route, standing still.
-    public func seek(fraction: Double) {
-        onTimetable = false
+    /// Driving back to the start ("Hin und zurück").
+    public var isReturning: Bool { !forward }
+
+    /// Jumps to a fraction (0...1) of the route, standing still. `returning` means the
+    /// fraction counts on the way back. With `keepTimetable` a train goes on from there as a
+    /// late one, or waits for its departure.
+    public func seek(fraction: Double, returning: Bool = false, keepTimetable: Bool = false) {
+        if returning != isReturning {
+            forward = !returning
+            plan = forward ? originalPlan : originalPlan.reversed()
+            (path, stops, envelope) = Self.prepare(plan: plan, profile: profile, endBehavior: endBehavior)
+            lap = max(lap, returning ? 1 : 0)
+        }
+        onTimetable = onTimetable && keepTimetable && !returning
         departureAt = nil
+        segmentCap = nil
+        segmentCruise = nil
+        cruiseComputedAt = -.infinity
         s = min(max(0, fraction), 1) * path.length
         v = 0
         dwellLeft = 0
         finished = false
         nextStopIndex = stops.firstIndex { $0.distance > s + 0.5 } ?? stops.count
+        if onTimetable {
+            var departure = s < 1 ? plan.timetable?.departure : nil
+            if let i = stops.firstIndex(where: { abs($0.distance - s) <= profile.spacing }), stops[i].departure.map({ $0 > now() }) == true {
+                s = stops[i].distance
+                nextStopIndex = i + 1
+                departure = stops[i].departure
+            }
+            if let departure, departure > now() { wait(until: departure) }
+        }
     }
 
     private func cruiseNow() -> Double {
@@ -279,6 +302,17 @@ public final class MotionSimulator {
         return currentSample()
     }
 
+    /// Advances by a longer time, in small steps.
+    @discardableResult
+    public func advance(_ seconds: Double) -> MotionSample {
+        var left = seconds.isFinite ? min(max(0, seconds), 600) : 0
+        while left > 1.5, !finished {
+            step(1)
+            left -= 1
+        }
+        return step(left)
+    }
+
     private func arrive() {
         if nextStopIndex < stops.count {
             let stop = stops[nextStopIndex]
@@ -306,6 +340,12 @@ public final class MotionSimulator {
             (path, stops, envelope) = Self.prepare(plan: plan, profile: profile, endBehavior: endBehavior)
             restartLap()
         case .loop:
+            if !forward {
+                // The way back ends at the start: from here forward again, without a jump.
+                forward = true
+                plan = originalPlan
+                (path, stops, envelope) = Self.prepare(plan: plan, profile: profile, endBehavior: endBehavior)
+            }
             restartLap()
         }
     }
@@ -387,13 +427,16 @@ extension MotionSimulator {
         guard let arrival else { segmentCruise = nil; return }
         guard clock - cruiseComputedAt >= 20 else { return }
         // Close to the station the braking curve is in charge.
-        if segmentCruise != nil && end - s < 1500 { return }
+        if segmentCap != nil && end - s < 1500 { return }
         cruiseComputedAt = clock
         let left = arrival.timeIntervalSince(now())
         let needed = cruise(from: s, to: end, startSpeed: v, seconds: left)
         if segmentCap == nil {
-            // A late train may hurry, but not turn into a rocket.
-            let average = (end - s) / max(left, 60)
+            // A late train may hurry, but not turn into a rocket: what counts is the planned time.
+            let previous = stops[..<nextStopIndex].last { $0.departure != nil || $0.arrival != nil }
+            let from = previous?.departure ?? previous?.arrival ?? plan.timetable?.departure
+            let planned = from.map { arrival.timeIntervalSince($0) } ?? left
+            let average = (end - (previous?.distance ?? 0)) / max(planned, 60)
             segmentCap = max(80 / 3.6, min(needed * 1.15, average * 1.7))
         }
         let speed = min(needed, segmentCap ?? needed)

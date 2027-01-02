@@ -228,8 +228,22 @@ public enum TrainSearch {
                          map: { try await RailRoute.search(from: from, to: to, radius: $0) })
     }
 
-    static func search(radius: Int, timetable: () async throws -> TransitRoute.Result,
-                       map: (Int) async throws -> [RailRoute.Candidate]) async throws -> [RailRoute.Candidate] {
+    /// Ends the work when it takes longer.
+    private static func limited<T: Sendable>(to seconds: Double, _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await work() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw URLError(.timedOut) }
+            return first
+        }
+    }
+
+    static func search(radius: Int, patience: Double = 20, timetable: () async throws -> TransitRoute.Result,
+                       map: @escaping @Sendable (Int) async throws -> [RailRoute.Candidate]) async throws -> [RailRoute.Candidate] {
         var coarse: [RailRoute.Candidate] = []
         var timetableAnswered = false
         do {
@@ -244,7 +258,9 @@ public enum TrainSearch {
         let radii = timetableAnswered ? [radius] : [radius] + [2500, 8000].filter { $0 > radius }
         for r in radii {
             do {
-                return try await map(r) + coarse
+                // With something to show already, nobody wants to wait for minutes.
+                if !coarse.isEmpty { return try await limited(to: patience) { try await map(r) } + coarse }
+                return try await map(r)
             } catch RailRoute.RailError.noRoutes {
                 continue
             } catch {

@@ -59,19 +59,20 @@ fn route_input(coordinates: &[f64], speed: f64, step: f64) -> plist::Dictionary 
 }
 
 /// One request on a connection of its own. Now and then the device acknowledges a request
-/// without ever sending the result, so every try is bounded and there is a second one.
+/// without ever sending the result, so every try is bounded and there may be a second one.
 fn invoke(
     adapter: *mut AdapterHandle,
     handshake: *mut RsdHandshakeHandle,
     action: &'static str,
     input: plist::Dictionary,
     timeout_ms: u64,
+    tries: usize,
 ) -> *mut IdeviceFfiError {
     let res: Result<(), IdeviceError> = run_sync_local(async move {
         let adapter = unsafe { &mut (*adapter).0 };
         let handshake = unsafe { &mut (*handshake).0 };
         let mut last = IdeviceError::Timeout;
-        for _ in 0..2 {
+        for _ in 0..tries {
             let call = async {
                 let mut service = LocationService::connect_rsd(adapter, handshake).await?;
                 service
@@ -116,13 +117,14 @@ pub unsafe extern "C" fn rs_motion_play(
     let coordinates = unsafe { std::slice::from_raw_parts(coordinates, count * 2) };
     if count == 1 {
         let input = point(coordinates[0], coordinates[1]);
-        return invoke(adapter, handshake, SET, input, timeout_ms);
+        return invoke(adapter, handshake, SET, input, timeout_ms, 2);
     }
     if !(speed.is_finite() && speed > 0.0 && step.is_finite() && step > 0.0) {
         return ffi_err!(IdeviceError::FfiInvalidArg);
     }
     let input = route_input(coordinates, speed, step);
-    invoke(adapter, handshake, ROUTE, input, timeout_ms)
+    // A second try would start where the device was seconds ago; the caller sends a new piece.
+    invoke(adapter, handshake, ROUTE, input, timeout_ms, 1)
 }
 
 /// Ends the simulation of this service; the real location comes back.
@@ -138,7 +140,7 @@ pub unsafe extern "C" fn rs_motion_clear(
     if adapter.is_null() || handshake.is_null() {
         return ffi_err!(IdeviceError::FfiInvalidArg);
     }
-    invoke(adapter, handshake, CLEAR, plist::Dictionary::new(), timeout_ms)
+    invoke(adapter, handshake, CLEAR, plist::Dictionary::new(), timeout_ms, 2)
 }
 
 #[cfg(test)]

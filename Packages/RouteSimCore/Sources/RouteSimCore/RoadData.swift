@@ -210,25 +210,51 @@ public enum RoadData {
     public static func add(to plan: RoutePlan, signals: Bool, endpoints: [URL] = RailRoute.defaultEndpoints,
                            session: URLSession = .shared) async throws -> RoutePlan {
         guard plan.path.length <= maxLength else { throw RailRoute.RailError.network("Route zu lang für Tempolimits") }
-        let queries = queries(for: plan.path)
-        var answers: [Data] = []
-        // The public servers allow two requests at a time.
-        for start in stride(from: 0, to: queries.count, by: 2) {
-            try await withThrowingTaskGroup(of: Data.self) { group in
-                for q in queries[start..<min(queries.count, start + 2)] {
-                    group.addTask { try await download(q, endpoints: endpoints, session: session) }
-                }
-                for try await data in group { answers.append(data) }
-            }
-        }
+        let answers = try await collect(queries(for: plan.path)) { try await download($0, endpoints: endpoints, session: session) }
         return try apply(answers, to: plan, signals: signals, seed: UInt64.random(in: 0 ... .max))
+    }
+
+    /// Fetches all pieces, each a second time if needed. A missing piece only costs its own
+    /// stretch: there the limit before it stays. With most of them missing it is an error.
+    static func collect(_ queries: [String], pause: Double = 2, _ fetch: @escaping @Sendable (String) async throws -> Data) async throws -> [Data] {
+        var answers: [Data] = []
+        var open = queries
+        var last: Error = RailRoute.RailError.network("kein Server")
+        for attempt in 0..<2 where !open.isEmpty {
+            if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000)) }
+            var failed: [String] = []
+            // The public servers allow two requests at a time.
+            for start in stride(from: 0, to: open.count, by: 2) {
+                await withTaskGroup(of: (String, Result<Data, Error>).self) { group in
+                    for q in open[start..<min(open.count, start + 2)] {
+                        group.addTask {
+                            do { return (q, .success(try await fetch(q))) } catch { return (q, .failure(error)) }
+                        }
+                    }
+                    for await (q, result) in group {
+                        switch result {
+                        case .success(let data): answers.append(data)
+                        case .failure(let error):
+                            last = error
+                            failed.append(q)
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+                // Nothing at all gets through: do not go on for minutes.
+                if answers.isEmpty && start >= 2 { throw last }
+            }
+            open = failed
+        }
+        guard open.count * 3 <= queries.count else { throw last }
+        return answers
     }
 
     static func download(_ query: String, endpoints: [URL], session: URLSession) async throws -> Data {
         var last: Error = RailRoute.RailError.network("kein Server")
         for url in endpoints {
             try Task.checkCancellation()
-            var req = URLRequest(url: url, timeoutInterval: 25)
+            var req = URLRequest(url: url, timeoutInterval: 45)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.setValue("RouteSim/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
@@ -237,6 +263,11 @@ public enum RoadData {
                 let (data, resp) = try await session.data(for: req)
                 if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                     last = RailRoute.RailError.network("HTTP \(http.statusCode)")
+                    continue
+                }
+                // A server under load answers with a web page instead of data.
+                guard (try? JSONDecoder().decode(RailRoute.Response.self, from: data)) != nil else {
+                    last = RailRoute.RailError.network("Server überlastet")
                     continue
                 }
                 return data

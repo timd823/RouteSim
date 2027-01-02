@@ -27,6 +27,11 @@ struct LiveHUD: View {
                             .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(plan.mode.tint)
                             .font(.subheadline.weight(.semibold))
                     }
+                    if sample.phase == .stoppedByUser, engine.next == nil {
+                        Button("Andere Fahrt ab hier", systemImage: "arrow.triangle.turn.up.right.diamond") { onContinue() }
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                            .font(.subheadline.weight(.semibold))
+                    }
                 } else if let c = fixedCoordinate {
                     HStack(spacing: 12) {
                         IconBadge(systemImage: "mappin", color: PlanMode.fixed.tint, size: 40)
@@ -139,7 +144,7 @@ struct LiveHUD: View {
                     info("Nächster Halt · " + (engine.nextArrival.map { "\(clockTime($0)) · " } ?? "")
                             + kilometres(next.distance - sample.distanceTravelled), next.name)
                 } else {
-                    info("Ziel", plan.endName ?? plan.name)
+                    info(engine.next == nil ? "Ziel" : "Danach", engine.next?.name ?? engine.destinationName ?? plan.name)
                 }
                 info("Noch", kilometres(sample.distanceRemaining))
                 appsSee
@@ -260,6 +265,8 @@ struct PlaceSearchSheet: View {
     @State private var note: String?
     @State private var failed: MKLocalSearchCompletion?
     @State private var location = CurrentLocation()
+    /// Closing the sheet ends it, a late answer must not change the plan any more.
+    @State private var looking: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -270,7 +277,14 @@ struct PlaceSearchSheet: View {
             .scrollContentBackground(.hidden)
             .overlay {
                 if !search.query.isEmpty && search.results.isEmpty {
-                    if search.isSearching { ProgressView() } else { ContentUnavailableView.search(text: search.query) }
+                    if search.isSearching {
+                        ProgressView()
+                    } else if search.failed {
+                        ContentUnavailableView("Suche gerade nicht möglich", systemImage: "wifi.slash",
+                                               description: Text("Prüfe deine Internetverbindung."))
+                    } else {
+                        ContentUnavailableView.search(text: search.query)
+                    }
                 }
             }
             .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Ort, Adresse, Bahnhof")
@@ -280,6 +294,7 @@ struct PlaceSearchSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { dismiss() } }
             }
             .onAppear { search.setRegion(around: near) }
+            .onDisappear { looking?.cancel() }
         }
         .presentationDetents([.medium, .large])
     }
@@ -291,8 +306,10 @@ struct PlaceSearchSheet: View {
                 if let here { return pick(Place(name: "Aktueller Ort", coordinate: here)) }
                 locating = true
                 note = nil
-                Task {
-                    if let c = await location.get() {
+                looking = Task {
+                    let found = await location.get()
+                    guard !Task.isCancelled else { return }
+                    if let c = found {
                         pick(Place(name: "Aktueller Ort", coordinate: c))
                     } else {
                         note = "Standort gerade nicht verfügbar"
@@ -321,8 +338,10 @@ struct PlaceSearchSheet: View {
             row(item.title, subtitle.isEmpty ? nil : subtitle, icon: "mappin", color: PlanMode.fixed.tint) {
                 locating = true
                 failed = nil
-                Task {
-                    if let place = await search.resolve(item) { pick(place) } else { failed = item }
+                looking = Task {
+                    let found = await search.resolve(item)
+                    guard !Task.isCancelled else { return }
+                    if let found { pick(found) } else { failed = item }
                     locating = false
                 }
             }

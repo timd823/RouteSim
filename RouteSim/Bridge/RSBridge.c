@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,10 +25,24 @@ struct RSSession {
     LocationSimulationHandle *location;
     /// The location was last set through the CoreDevice service (the one with a speed).
     int motion;
+    /// How often in a row that service did not take a fixed location.
+    int motion_misses;
+    /// Requests in a row that the plain service has not answered.
+    int dvt_misses;
 };
 
 /// Limit for one try of a CoreDevice request; it normally takes well under 100 ms.
-#define RS_MOTION_TIMEOUT_MS 2000
+#define RS_MOTION_TIMEOUT_MS 4000
+/// The same for the plain location service, per step.
+#define RS_DVT_TIMEOUT_MS 5000
+/// The plain service holds the location only while its connection lives. So a missing answer is
+/// no reason to close it, only this many in a row are.
+#define RS_DVT_MAX_MISSES 5
+#define RS_IDEVICE_ERR_TIMEOUT 109
+#define RS_IDEVICE_ERR_SOCKET 1
+#define RS_ALIVE_TIMEOUT_MS 12000
+/// After this many misses a fixed location only goes through the plain service.
+#define RS_MOTION_MAX_MISSES 3
 
 struct RSHeartbeat {
     HeartbeatClientHandle *client;
@@ -39,6 +54,8 @@ struct RSHeartbeat {
 static pthread_once_t rs_init_once = PTHREAD_ONCE_INIT;
 
 static void rs_init_logger(void) {
+    // Writing to a connection that is already gone must be an error, not the end of the app.
+    signal(SIGPIPE, SIG_IGN);
     idevice_init_logger(ErrorLevel, Disabled, NULL);
 }
 
@@ -167,53 +184,6 @@ static int rs_parse_ip(const char *ip, uint16_t port, struct sockaddr_in *addr, 
     return 0;
 }
 
-/// One tunnel_create_rppairing call on its own thread. The RPPairing handshake has
-/// no read timeout of its own, so a device that accepts but never answers would
-/// block forever; the caller waits a bounded time and abandons the job instead.
-typedef struct {
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-    int done;
-    int abandoned;
-    struct sockaddr_in addr;
-    char label[64];
-    RpPairingFileHandle *rp;
-    AdapterHandle *adapter;
-    RsdHandshakeHandle *handshake;
-    IdeviceFfiError *error;
-} RSRpJob;
-
-static void rs_rp_job_free(RSRpJob *job) {
-    if (job->rp) rp_pairing_file_free(job->rp);
-    if (job->handshake) rsd_handshake_free(job->handshake);
-    if (job->adapter) adapter_free(job->adapter);
-    if (job->error) idevice_error_free(job->error);
-    pthread_mutex_destroy(&job->lock);
-    pthread_cond_destroy(&job->cond);
-    free(job);
-}
-
-static void *rs_rp_worker(void *arg) {
-    RSRpJob *job = arg;
-    AdapterHandle *adapter = NULL;
-    RsdHandshakeHandle *handshake = NULL;
-    IdeviceFfiError *e = tunnel_create_rppairing((const idevice_sockaddr *)&job->addr,
-                                                 sizeof job->addr, job->label, job->rp, NULL,
-                                                 NULL, &adapter, &handshake);
-    pthread_mutex_lock(&job->lock);
-    job->adapter = adapter;
-    job->handshake = handshake;
-    job->error = e;
-    job->done = 1;
-    int abandoned = job->abandoned;
-    pthread_cond_signal(&job->cond);
-    pthread_mutex_unlock(&job->lock);
-    if (abandoned) {
-        rs_rp_job_free(job);
-    }
-    return NULL;
-}
-
 /// RemotePairing: TCP -> RPPairing verify -> TLS-PSK
 /// tunnel -> RSD. Both outputs are owned by the caller.
 static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
@@ -237,65 +207,10 @@ static int rs_rp_tunnel(const char *ip, uint16_t port, const uint8_t *pairing,
         return rc;
     }
 
-    RSRpJob *job = calloc(1, sizeof *job);
-    if (job == NULL) {
-        rp_pairing_file_free(rp);
-        rs_write_err(err, err_len, "setup", "out of memory");
-        return -1;
-    }
-    pthread_mutex_init(&job->lock, NULL);
-    pthread_cond_init(&job->cond, NULL);
-    job->addr = addr;
-    job->rp = rp;
-    snprintf(job->label, sizeof job->label, "%s", label);
-
-    pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&thread, &attr, rs_rp_worker, job) != 0) {
-        pthread_attr_destroy(&attr);
-        rs_rp_job_free(job);
-        rs_write_err(err, err_len, "setup", "could not start tunnel thread");
-        return -1;
-    }
-    pthread_attr_destroy(&attr);
-
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += (time_t)(rs_timeout_s + 5);
-
-    pthread_mutex_lock(&job->lock);
-    while (!job->done) {
-        if (pthread_cond_timedwait(&job->cond, &job->lock, &deadline) == ETIMEDOUT) {
-            break;
-        }
-    }
-    if (!job->done) {
-        // The worker frees the job when the call finally returns.
-        job->abandoned = 1;
-        pthread_mutex_unlock(&job->lock);
-        rs_write_err(err, err_len, "remote pairing tunnel",
-                     "no answer from the iPhone (timeout) - LocalDevVPN on, right port?");
-        return -4;
-    }
-    pthread_mutex_unlock(&job->lock);
-
-    if (job->error != NULL) {
-        IdeviceFfiError *e = job->error;
-        job->error = NULL;
-        rc = rs_take_err(e, err, err_len, "remote pairing tunnel (still paired?)");
-    } else if (job->adapter == NULL || job->handshake == NULL) {
-        rs_write_err(err, err_len, "remote pairing tunnel", "no tunnel handles returned");
-        rc = -1;
-    } else {
-        *adapter = job->adapter;
-        *handshake = job->handshake;
-        job->adapter = NULL;
-        job->handshake = NULL;
-        rc = 0;
-    }
-    rs_rp_job_free(job);
+    rc = rs_take_err(rs_net_tunnel(ip, ntohs(addr.sin_port), label, rp, (rs_timeout_s + 5) * 1000,
+                                   adapter, handshake),
+                     err, err_len, "remote pairing tunnel (still paired?)");
+    rp_pairing_file_free(rp);
     return rc;
 }
 
@@ -331,16 +246,17 @@ static int rs_session_dvt(RSSession *s, char *err, size_t err_len) {
     if (s->location != NULL) {
         return 0;
     }
-    int rc = 0;
-    if (s->remote_server == NULL) {
-        rc = rs_take_err(remote_server_connect_rsd(s->adapter, s->handshake, &s->remote_server),
-                         err, err_len, "DVT (developer disk image mounted? Developer Mode on?)");
-    }
-    if (rc == 0) {
-        rc = rs_take_err(location_simulation_new(s->remote_server, &s->location), err, err_len,
-                         "location service");
-    }
-    return rc;
+    return rs_take_err(rs_dvt_open(s->adapter, s->handshake, RS_DVT_TIMEOUT_MS, &s->remote_server,
+                                   &s->location),
+                       err, err_len, "DVT (developer disk image mounted? Developer Mode on?)");
+}
+
+static void rs_session_close_dvt(RSSession *s) {
+    // The location client borrows the remote server, which borrows the tunnel.
+    if (s->location) location_simulation_free(s->location);
+    if (s->remote_server) remote_server_free(s->remote_server);
+    s->location = NULL;
+    s->remote_server = NULL;
 }
 
 static int rs_session_has_motion(RSSession *s) {
@@ -372,28 +288,92 @@ int rs_session_play(RSSession *s, const double *coordinates, size_t count, doubl
     return rc;
 }
 
-int rs_session_set_location(RSSession *s, double latitude, double longitude,
+int rs_session_set_location(RSSession *s, double latitude, double longitude, int lasting,
                             char *err, size_t err_len) {
     if (s == NULL) {
         rs_write_err(err, err_len, "set location", "not connected");
         return -1;
     }
-    if (s->motion) {
-        // Stay with the service that currently holds the location.
+    // With the plain service open, stay with it: closing it could end the simulation.
+    if (lasting && s->location == NULL && s->motion_misses < RS_MOTION_MAX_MISSES &&
+        rs_session_has_motion(s)) {
         const double point[2] = {latitude, longitude};
         IdeviceFfiError *e = rs_motion_play(s->adapter, s->handshake, point, 1, 0, 0,
                                             RS_MOTION_TIMEOUT_MS);
         if (e == NULL) {
+            s->motion = 1;
+            s->motion_misses = 0;
             return 0;
         }
-        idevice_error_free(e);
+        s->motion_misses++;
+        // The location is there already, and it stays without us.
+        int missed = s->motion && s->motion_misses < RS_MOTION_MAX_MISSES;
+        int rc = rs_take_err(e, err, err_len, "set location");
+        if (missed) {
+            return rs_session_alive(s) ? RS_ERR_NO_ANSWER : RS_ERR_TUNNEL;
+        }
+        (void)rc;
     }
-    int rc = rs_session_dvt(s, err, err_len);
-    if (rc == 0) {
-        rc = rs_take_err(location_simulation_set(s->location, latitude, longitude), err, err_len,
-                         "set location");
+    int rc = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int opened = s->location == NULL;
+        rc = rs_session_dvt(s, err, err_len);
+        if (rc == 0) {
+            rc = rs_take_err(rs_dvt_set(s->location, latitude, longitude, RS_DVT_TIMEOUT_MS), err,
+                             err_len, "set location");
+        }
+        if (rc == 0) {
+            s->dvt_misses = 0;
+            if (opened && attempt > 0) {
+                // The end of the old connection may reach the service after this.
+                usleep(700 * 1000);
+                idevice_error_free(
+                    rs_dvt_set(s->location, latitude, longitude, RS_DVT_TIMEOUT_MS));
+            }
+            return 0;
+        }
+        if (!rs_session_alive(s)) {
+            return RS_ERR_TUNNEL;
+        }
+        if (!opened && rc == RS_IDEVICE_ERR_TIMEOUT && ++s->dvt_misses < RS_DVT_MAX_MISSES) {
+            return RS_ERR_NO_ANSWER;
+        }
+        // Only the service needs a new connection, not the tunnel.
+        rs_session_close_dvt(s);
     }
     return rc;
+}
+
+int rs_session_is_lasting(const RSSession *s) {
+    return s != NULL && s->motion && s->location == NULL;
+}
+
+int rs_session_alive(RSSession *s) {
+    return s != NULL && rs_net_tunnel_alive(s->adapter, s->handshake, RS_ALIVE_TIMEOUT_MS);
+}
+
+void rs_session_reset_services(RSSession *s) {
+    if (s != NULL) {
+        rs_session_close_dvt(s);
+        s->motion_misses = 0;
+        s->dvt_misses = 0;
+    }
+}
+
+int rs_session_heartbeat(RSSession *s, RSHeartbeat **out, char *err, size_t err_len) {
+    if (s == NULL || out == NULL) {
+        rs_write_err(err, err_len, "heartbeat", "not connected");
+        return -1;
+    }
+    *out = NULL;
+    RSHeartbeat *hb = calloc(1, sizeof *hb);
+    if (hb == NULL) {
+        rs_write_err(err, err_len, "setup", "out of memory");
+        return -1;
+    }
+    rs_net_share_tunnel(s->adapter, s->handshake, &hb->adapter, &hb->handshake);
+    *out = hb;
+    return 0;
 }
 
 int rs_session_clear_location(RSSession *s, char *err, size_t err_len) {
@@ -414,7 +394,7 @@ int rs_session_clear_location(RSSession *s, char *err, size_t err_len) {
     char dvt_err[256] = "";
     int rc = rs_session_dvt(s, dvt_err, sizeof dvt_err);
     if (rc == 0) {
-        rc = rs_take_err(location_simulation_clear(s->location), dvt_err, sizeof dvt_err,
+        rc = rs_take_err(rs_dvt_clear(s->location, RS_DVT_TIMEOUT_MS), dvt_err, sizeof dvt_err,
                          "clear location");
     }
     if (rc != 0 && !dvt_was_open && motion_rc == 0) {
@@ -422,6 +402,10 @@ int rs_session_clear_location(RSSession *s, char *err, size_t err_len) {
     }
     if (rc != 0 && err != NULL && err_len > 0) {
         snprintf(err, err_len, "%s", dvt_err);
+    }
+    if (rc == 0 && (motion_rc == RS_IDEVICE_ERR_TIMEOUT || motion_rc == RS_IDEVICE_ERR_SOCKET)) {
+        // The service is there but did not say that it let go. Do not claim it.
+        return motion_rc;
     }
     if (rc == 0) {
         s->motion = 0;
@@ -433,76 +417,36 @@ void rs_session_close(RSSession *s) {
     if (s == NULL) {
         return;
     }
-    // The location client borrows the remote server, which borrows the tunnel.
-    if (s->location) location_simulation_free(s->location);
-    if (s->remote_server) remote_server_free(s->remote_server);
+    rs_session_close_dvt(s);
     if (s->handshake) rsd_handshake_free(s->handshake);
     if (s->adapter) adapter_free(s->adapter);
     free(s);
 }
 
-static int rs_count_images(ImageMounterHandle *mounter, int *mounted, char *err, size_t err_len) {
-    plist_t *devices = NULL;
+int rs_session_image_mounted(RSSession *s, int *mounted, char *err, size_t err_len) {
+    if (s == NULL || mounted == NULL) {
+        rs_write_err(err, err_len, "image mounter", "not connected");
+        return -1;
+    }
     size_t count = 0;
-    int rc = rs_take_err(image_mounter_copy_devices(mounter, &devices, &count), err, err_len,
-                         "list images");
-    if (rc == 0) {
-        *mounted = count > 0 ? 1 : 0;
-        if (devices != NULL) {
-            idevice_plist_array_free(devices, count);
-        }
-    }
+    int rc = rs_take_err(rs_net_count_images(s->adapter, s->handshake, 15000, &count), err, err_len,
+                         "image mounter");
+    *mounted = rc == 0 && count > 0;
     return rc;
 }
 
-int rs_ddi_status(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                  int *mounted, char *err, size_t err_len) {
-    if (mounted == NULL) {
-        rs_write_err(err, err_len, "setup", "null output");
+int rs_session_mount_image(RSSession *s, const uint8_t *image, size_t image_len,
+                           const uint8_t *trust_cache, size_t trust_cache_len,
+                           const uint8_t *build_manifest, size_t build_manifest_len, char *err,
+                           size_t err_len) {
+    if (s == NULL || image == NULL || trust_cache == NULL || build_manifest == NULL) {
+        rs_write_err(err, err_len, "mount", "not connected or missing image files");
         return -1;
     }
-    *mounted = 0;
-
-    AdapterHandle *adapter = NULL;
-    RsdHandshakeHandle *handshake = NULL;
-    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &adapter, &handshake,
-                          err, err_len);
-    if (rc != 0) {
-        return rc;
-    }
-    ImageMounterHandle *mounter = NULL;
-    rc = rs_take_err(image_mounter_connect_rsd(adapter, handshake, &mounter), err, err_len,
-                     "image mounter");
-    if (rc == 0) {
-        rc = rs_count_images(mounter, mounted, err, err_len);
-        image_mounter_free(mounter);
-    }
-    rsd_handshake_free(handshake);
-    adapter_free(adapter);
-    return rc;
-}
-
-int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                 const uint8_t *image, size_t image_len,
-                 const uint8_t *trust_cache, size_t trust_cache_len,
-                 const uint8_t *build_manifest, size_t build_manifest_len,
-                 char *err, size_t err_len) {
-    if (image == NULL || trust_cache == NULL || build_manifest == NULL) {
-        rs_write_err(err, err_len, "mount", "missing image files");
-        return -1;
-    }
-    AdapterHandle *adapter = NULL;
-    RsdHandshakeHandle *handshake = NULL;
-    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim", &adapter, &handshake,
-                          err, err_len);
-    if (rc != 0) {
-        return rc;
-    }
-
     uint64_t chip_id = 0;
     LockdowndClientHandle *lockdown = NULL;
-    rc = rs_take_err(lockdownd_connect_rsd(adapter, handshake, &lockdown), err, err_len,
-                     "lockdown");
+    int rc = rs_take_err(lockdownd_connect_rsd(s->adapter, s->handshake, &lockdown), err, err_len,
+                         "lockdown");
     if (rc == 0) {
         plist_t value = NULL;
         rc = rs_take_err(lockdownd_get_value(lockdown, "UniqueChipID", NULL, &value), err,
@@ -520,54 +464,31 @@ int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_
 
     if (rc == 0) {
         ImageMounterHandle *mounter = NULL;
-        rc = rs_take_err(image_mounter_connect_rsd(adapter, handshake, &mounter), err, err_len,
-                         "image mounter");
+        rc = rs_take_err(image_mounter_connect_rsd(s->adapter, s->handshake, &mounter), err,
+                         err_len, "image mounter");
         if (rc == 0) {
             rc = rs_take_err(image_mounter_mount_personalized_rsd(
-                                 mounter, adapter, handshake, image, image_len, trust_cache,
+                                 mounter, s->adapter, s->handshake, image, image_len, trust_cache,
                                  trust_cache_len, build_manifest, build_manifest_len, NULL,
                                  chip_id),
                              err, err_len, "mount developer disk image");
             image_mounter_free(mounter);
         }
     }
-
-    rsd_handshake_free(handshake);
-    adapter_free(adapter);
     return rc;
 }
 
-int rs_heartbeat_open(const char *ip, uint16_t rp_port, const uint8_t *pairing,
-                      size_t pairing_len, RSHeartbeat **out, char *err, size_t err_len) {
-    if (out == NULL) {
-        rs_write_err(err, err_len, "setup", "null output");
-        return -1;
-    }
-    *out = NULL;
-
-    RSHeartbeat *hb = calloc(1, sizeof *hb);
-    if (hb == NULL) {
-        rs_write_err(err, err_len, "setup", "out of memory");
-        return -1;
-    }
-    int rc = rs_rp_tunnel(ip, rp_port, pairing, pairing_len, "RouteSim-Heartbeat", &hb->adapter,
-                          &hb->handshake, err, err_len);
-    if (rc == 0) {
-        rc = rs_take_err(heartbeat_connect_rsd(hb->adapter, hb->handshake, &hb->client), err,
-                         err_len, "heartbeat");
-    }
-    if (rc != 0) {
-        rs_heartbeat_close(hb);
-        return rc;
-    }
-    *out = hb;
-    return 0;
-}
-
 int rs_heartbeat_tick(RSHeartbeat *hb, uint64_t *interval, char *err, size_t err_len) {
-    if (hb == NULL || hb->client == NULL || interval == NULL) {
+    if (hb == NULL || interval == NULL) {
         rs_write_err(err, err_len, "heartbeat", "not connected");
         return -1;
+    }
+    if (hb->client == NULL) {
+        int rc = rs_take_err(rs_net_heartbeat(hb->adapter, hb->handshake, 15000, &hb->client), err,
+                             err_len, "heartbeat");
+        if (rc != 0) {
+            return rc;
+        }
     }
     uint64_t next = *interval;
     // Give the device some slack beyond the interval it asked for.

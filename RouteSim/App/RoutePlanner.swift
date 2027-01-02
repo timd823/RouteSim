@@ -54,6 +54,8 @@ enum RoutePlanner {
                 throw PlannerError.noRoute(error.localizedDescription)
             }
         }
+        // Apple begins at the nearest road. Begin exactly where the start is, so nothing jumps.
+        if let first = all.first, Geo.distance(first, waypoints[0].coordinate) > 2 { all.insert(waypoints[0].coordinate, at: 0) }
         let path = Polyline(all)
         guard path.points.count >= 2 else { throw PlannerError.noRoute("leere Route") }
         let name = "\(mode.title): \(waypoints.first!.name) → \(waypoints.last!.name)"
@@ -64,7 +66,8 @@ enum RoutePlanner {
     /// Straight lines between tapped points; each tapped point becomes a short stop if asked.
     static func manualRoute(mode: TravelMode, waypoints: [Place], stopAtWaypoints: Bool) -> RoutePlan? {
         guard waypoints.count >= 2 else { return nil }
-        let path = Polyline(waypoints.map(\.coordinate))
+        // Fine enough that long straight lines follow the curve of the earth.
+        let path = Polyline(waypoints.map(\.coordinate)).resampled(spacing: 1000)
         var stops: [RouteStop] = []
         if stopAtWaypoints {
             var minS = 0.0
@@ -76,6 +79,21 @@ enum RoutePlanner {
         }
         return RoutePlan(name: "\(mode.title): eigene Route", mode: mode, path: path, stops: stops,
                          startName: waypoints.first!.name, endName: waypoints.last!.name)
+    }
+
+    /// The way from the current location to where a route begins. Always finds one.
+    static func approach(from here: Coordinate, to start: Coordinate, name: String) async -> RoutePlan {
+        let mode: TravelMode = Geo.distance(here, start) < 1500 ? .walking : .driving
+        let points = [Place(name: "Mein Standort", coordinate: here), Place(name: name, coordinate: start)]
+        var plan = (try? await streetRoute(mode: mode, waypoints: points))
+            ?? RoutePlan(name: "", mode: mode, path: Polyline([here, start]))
+        if let last = plan.path.points.last, Geo.distance(last, start) > 2 {
+            plan = RoutePlan(name: "", mode: mode, path: Polyline(plan.path.points + [start]))
+        }
+        plan.name = "Weg zu \(name)"
+        plan.startName = "Mein Standort"
+        plan.endName = name
+        return plan
     }
 
     static func reverseName(_ c: Coordinate) async -> String {
@@ -101,6 +119,8 @@ final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDeleg
     }
     @Published private(set) var results: [MKLocalSearchCompletion] = []
     @Published private(set) var isSearching = false
+    /// The search itself failed, usually without internet.
+    @Published private(set) var failed = false
     private let completer = MKLocalSearchCompleter()
 
     override init() {
@@ -119,6 +139,7 @@ final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDeleg
         Task { @MainActor in
             self.results = r
             self.isSearching = more
+            self.failed = false
         }
     }
 
@@ -126,6 +147,7 @@ final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDeleg
         Task { @MainActor in
             self.results = []
             self.isSearching = false
+            self.failed = true
         }
     }
 

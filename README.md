@@ -13,8 +13,8 @@ iPhone-App zum Simulieren des Standorts. Sie läuft direkt auf dem iPhone über 
 - **Favoriten und Verlauf**: Alles Gestartete landet im Verlauf und lässt sich mit einem Tipp noch einmal starten.
 - **Dynamic Island und Sperrbildschirm** bei Auto- und Zugfahrten: Tempo, nächster Halt, Ankunft, Anhalten und Stopp.
 - **Richtet sich selbst ein**: Ist LocalDevVPN aus, öffnet RouteSim es, es verbindet sich und springt zurück. Fehlt nach einem Neustart das Developer Disk Image, wird es automatisch geladen und gemountet.
-- **Auch ohne WLAN**: RouteSim verbindet sich gezielt über LocalDevVPN und sucht den Port notfalls selbst. Hakt es, zeigt **Verbindung › Verbindung testen**, an welcher Stelle.
-- **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App wird die letzte Sitzung fortgesetzt.
+- **Auch mit mobilen Daten**: RouteSim verbindet sich gezielt über LocalDevVPN und sucht den Port notfalls selbst. Klappt es nicht, mobile Daten kurz aus- und wieder einschalten; die App führt dich durch. Hakt es, zeigt **Verbindung › Verbindung testen**, an welcher Stelle.
+- **Stabil**: Die Simulation endet nur, wenn du auf **Stopp** tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu und schickt dir eine Mitteilung. Im Hintergrund bleibt die App über Standort-Updates und optional stilles Audio wach. Nach einem Neustart der App geht es genau an der Stelle weiter, an der das iPhone steht.
 - **Kontrolle**: Die App zeigt an, welchen Standort iOS gerade wirklich meldet („Bestätigt“).
 
 > Der simulierte Standort gilt immer für **alle Apps**. iOS bietet ohne Jailbreak keine Auswahl einzelner Apps.
@@ -39,13 +39,15 @@ Installieren lässt sie sich mit SideStore, AltStore, LiveContainer oder Sideloa
 
 | Pfad | Inhalt |
 | --- | --- |
-| `native/rs_motion.rs` | Eigene Ergänzung zu idevice: Fahrt mit Tempo über den CoreDevice-Standortdienst. |
+| `native` | Eigene Ergänzungen zu idevice: Fahrt mit Tempo (`rs_motion.rs`), Standortdienst mit Zeitlimits (`rs_dvt.rs`), ein gemeinsamer Tunnel (`rs_net.rs`), Korrekturen am TCP-Stack (`patches`). |
 | `Packages/RouteSimCore` | Plattformunabhängiger Kern: Geometrie, Geschwindigkeitsprofil, Simulator, GPX, Zugsuche (Transitous, OpenStreetMap), Tempolimits, Favoriten. Mit Tests. |
 | `RouteSim/Bridge` | Kleine C-Schicht über [idevice](https://github.com/jkcoxson/idevice) (Tunnel, Standortdienst, Heartbeat, Disk-Image, Koppeln per Code). |
 | `RouteSim/App` | SwiftUI-App. |
 | `RouteSimWidget` | Live-Aktivitäten: Code beim Koppeln und laufende Fahrt. |
 | `Tests/PairingSimulator` | Spielt im Linux-Test das iPhone beim Koppeln per Code. |
 | `scripts/build-idevice.sh` | Baut idevice (fester Commit) als statische Bibliothek. |
+| `Tests/Simulation`, `simulation.yml` | Standort-Test: die echte App im iOS-Simulator gegen ein nachgebautes iPhone. |
+| `.github/workflows/simulation.yml` | Führt ihn bei jedem Push aus, oder von Hand unter **Actions → Standort-Test (Simulation)**. Das Ergebnis steht in der Zusammenfassung des Laufs. |
 | `.github/workflows/promote.yml` | Macht die getestete Beta zu „Latest“. |
 | `.github/workflows/build-ipa.yml` | Tests unter Linux und IPA-Build auf macOS. |
 

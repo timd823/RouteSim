@@ -4,7 +4,43 @@ Der Abschnitt der aktuellen Version und „Als Nächstes“ erscheinen automatis
 
 ## Als Nächstes
 
-- Ideen: Fußweg zum Bahnhof mitsimulieren, Abfahrtszeit für Züge selbst wählen
+- Was auf deinem iPhone beim Test von 1.4.0 auffällt
+- Idee: Abfahrtszeit für Züge selbst wählen
+
+## 1.4.0
+
+**Der Standort bleibt**
+
+- Ein **fester Standort** bleibt auch stehen, wenn die Verbindung kurz weg ist. Beim Übergang zu Fahrrad, Auto oder Zug geht es genau von dort weiter, ohne Sprung.
+- Liegt der Bahnhof ein Stück entfernt, geht es erst dorthin und dann mit dem Zug weiter
+- Bricht die Verbindung mitten in der Fahrt ab oder beendet iOS die App, macht RouteSim genau an der Stelle weiter, an der das iPhone gerade steht. Auch eine Pause und die Rückfahrt bleiben erhalten.
+- Im Hintergrund wird RouteSim besser wach gehalten und von iOS neu gestartet, falls es doch beendet wurde
+- Ist RouteSim länger als drei Minuten ungewollt weg, bekommst du eine Mitteilung
+- Nach „Stopp“ prüft RouteSim, ob der echte Standort wirklich zurück ist, und versucht es sonst weiter
+
+**Mobile Daten**
+
+- Klappt die Verbindung über mobile Daten nicht, führt dich eine Karte durch: **mobile Daten kurz ausschalten, warten, wieder einschalten**. Danach läuft es mit mobilen Daten weiter.
+- Alles läuft jetzt über eine einzige Verbindung, die den Wechsel zwischen WLAN und mobilen Daten übersteht
+
+**Behoben**
+
+- Eine hängende Anfrage kann die App nicht mehr blockieren oder beenden
+- Ein spätes „Stopp“ kann eine neue Fahrt nicht mehr löschen
+- Züge mit sehr kurzen Abständen zwischen den Halten kommen pünktlich an, verspätete Züge rasen nicht mehr
+- War die App im Hintergrund kurz angehalten, springt der Standort danach nicht mehr nach vorn (vorher bis zu 270 m bei einem schnellen Zug)
+- An Wendepunkten, zum Beispiel bei „Hin und zurück“, bleibt der Standort nicht mehr stehen und springt dann. Autos wenden jetzt langsam.
+- „Von vorne“, auf dem Rückweg gewählt, springt nicht mehr zum Ziel
+- Fährt dein Zug ab, während du noch planst, steigst du trotzdem am Bahnhof ein statt mitten auf der Strecke
+- Ein Tipp auf die Karte zählt sofort. GPX-Strecken mit gleichem Start und Ziel werden im Verlauf nicht mehr verwechselt.
+- Die Suche sagt, wenn das Internet fehlt
+
+**Tests**
+
+- Neuer Dauertest: über 400 simulierte Tage Fahrt mit Tausenden Neustarts, ohne dass sich der Standort dabei verschiebt
+- Neue Aktion **Standort-Test (Simulation)**: Sie bedient die App im iPhone-Simulator, vom festen Ort zum Fahrrad und zum Zug, mit abgebrochener Verbindung, im Hintergrund, geschlossen und mit mobilen Daten. Sie misst, ob der Standort springt oder verschwindet.
+
+Auf einem echten iPhone ist diese Version noch nicht getestet.
 
 ## 1.3.0
 

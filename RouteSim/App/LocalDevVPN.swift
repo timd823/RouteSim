@@ -50,6 +50,9 @@ final class LocalDevVPN: ObservableObject {
     nonisolated static func isUp(ip: String) -> Bool { interface(for: ip) != nil }
 
     nonisolated static func interface(for ip: String) -> (name: String, address: String)? {
+        #if targetEnvironment(simulator)
+        if SimulatedPhone.hasVPN { return ("utun9", "10.7.0.0") }
+        #endif
         let network = ip.split(separator: ".").prefix(2)
         guard network.count == 2 else { return nil }
         var list: UnsafeMutablePointer<ifaddrs>?

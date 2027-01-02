@@ -7,10 +7,13 @@ struct DeviceError: LocalizedError {
 
     static let timeout = DeviceError(message: "Zeitüberschreitung – keine Antwort vom iPhone (LocalDevVPN an?)", code: -100)
     /// The iPhone has no service that takes a speed.
-    static let noMotionCode: Int32 = -30
+    static let noMotionCode: Int32 = RS_ERR_NO_MOTION
     static let closed = DeviceError(message: "Verbindung geschlossen", code: -101)
 
     var errorDescription: String? { message }
+
+    /// Nothing is lost: the location stays as it was, just ask again.
+    var isHarmless: Bool { code == RS_ERR_NO_ANSWER }
 }
 
 /// Resumes a continuation exactly once, whichever of work/timeout finishes first.
@@ -25,7 +28,18 @@ private final class Once: @unchecked Sendable {
     }
 }
 
-/// One connection to the device's location simulation service.
+/// Seconds that only move forward, also when somebody sets the clock.
+func steadyTime() -> Double {
+    let seconds = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9
+    #if targetEnvironment(simulator)
+    return seconds * SimulatedPhone.timeLapse
+    #else
+    return seconds
+    #endif
+}
+
+/// One connection to the device. Everything runs inside this one tunnel, because a second one
+/// may be impossible to open (mobile data).
 ///
 /// Every blocking C call runs on this link's private serial queue. If a call hangs
 /// (for example LocalDevVPN was switched off mid-request) the caller gets a timeout,
@@ -39,6 +53,12 @@ final class DeviceLink: @unchecked Sendable {
     private var session: OpaquePointer?
     private let stateLock = NSLock()
     private var dead = false
+    private var open = false
+    /// The tunnel was there after the last call.
+    var hasTunnel: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return open && !dead
+    }
     var isDead: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return dead
@@ -75,20 +95,6 @@ final class DeviceLink: @unchecked Sendable {
         }
     }
 
-    /// Runs a connecting call with the remotepairing port (blocking lookup). After a
-    /// failure the cached port is dropped, so the next attempt looks it up again.
-    static func connecting<T>(ip: String, manual: UInt16, _ body: (UInt16) throws -> T) throws -> T {
-        let port = RemotePairingPort.resolve(ip: ip, manual: manual)
-        do {
-            let result = try body(port)
-            RemotePairingPort.confirm(port)
-            return result
-        } catch {
-            RemotePairingPort.invalidate(failed: port)
-            throw error
-        }
-    }
-
     static func withPairing<T>(_ data: Data, _ body: (UnsafePointer<UInt8>, Int) throws -> T) rethrows -> T {
         try data.withUnsafeBytes { raw in
             let p = raw.bindMemory(to: UInt8.self)
@@ -114,54 +120,84 @@ final class DeviceLink: @unchecked Sendable {
         }
     }
 
-    /// The same for work without a link. On timeout the work is abandoned, not stopped.
-    static func bounded<T>(timeout: TimeInterval, _ work: @escaping () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
-            let once = Once()
-            DispatchQueue(label: "routesim.device.oneshot", qos: .userInitiated).async {
-                let result = Result { try work() }
-                if once.claim() { cont.resume(with: result) }
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if once.claim() { cont.resume(throwing: DeviceError.timeout) }
-            }
-        }
-    }
-
     // MARK: - Operations (called on the link queue through perform)
 
     func openIfNeeded() throws {
+        if isDead { closeSession(); throw DeviceError.closed }
         if session != nil { return }
         var out: OpaquePointer?
-        let ip = self.ip
-        try Self.connecting(ip: ip, manual: rpPortOverride) { port in
+        let port = RemotePairingPort.resolve(ip: ip, manual: rpPortOverride)
+        do {
             try Self.withPairing(pairing) { p, n in
                 try Self.call { err, len in rs_session_open(ip, port, p, n, &out, err, len) }
             }
+        } catch {
+            // Look the port up again next time.
+            RemotePairingPort.invalidate(failed: port)
+            throw error
         }
+        RemotePairingPort.confirm(port)
         session = out
+        setOpen(true)
+        // Given up on while connecting: the location belongs to another link now.
+        if isDead { closeSession(); throw DeviceError.closed }
     }
 
-    func setLocation(_ lat: Double, _ lon: Double) throws {
+    /// Runs a call on the open session. A lost tunnel closes it, everything else keeps it.
+    private func onSession(_ body: (UnsafeMutablePointer<CChar>, Int) -> Int32) throws {
         // A link given up on must not move the device any more (e.g. after Stop).
-        if isDead { closeSession(); throw DeviceError.closed }
         try openIfNeeded()
         do {
-            try Self.call { err, len in rs_session_set_location(session, lat, lon, err, len) }
+            try Self.call(body)
         } catch {
-            closeSession()
+            if (error as? DeviceError)?.code == RS_ERR_TUNNEL { closeSession() }
             throw error
         }
     }
 
+    /// `lasting`: prefer the service that keeps the location without us. Returns whether it is used.
+    func setLocation(_ lat: Double, _ lon: Double, lasting: Bool) throws -> Bool {
+        try onSession { err, len in rs_session_set_location(session, lat, lon, lasting ? 1 : 0, err, len) }
+        return rs_session_is_lasting(session) != 0
+    }
+
     /// Lets the device drive a piece of the route itself, so apps also get speed and direction.
-    /// The connection stays open when only this service fails (code of the thrown error).
     func play(_ leg: MotionLeg) throws {
-        if isDead { closeSession(); throw DeviceError.closed }
-        try openIfNeeded()
         let coordinates = leg.points.flatMap { [$0.latitude, $0.longitude] }
-        try Self.call { err, len in
+        try onSession { err, len in
             rs_session_play(session, coordinates, leg.points.count, leg.speed, leg.step, err, len)
+        }
+    }
+
+    /// New connections to the location services, inside the same tunnel.
+    func resetServices() {
+        if let session, !isDead { rs_session_reset_services(session) }
+    }
+
+    func imageMounted() throws -> Bool {
+        var mounted: Int32 = 0
+        try onSession { err, len in rs_session_image_mounted(session, &mounted, err, len) }
+        return mounted != 0
+    }
+
+    func mount(image: Data, trustCache: Data, manifest: Data) throws {
+        rs_bridge_init(60)
+        defer { rs_bridge_init(10) }
+        do {
+            try Self.withPairing(image) { ip, iN in
+                try Self.withPairing(trustCache) { tp, tN in
+                    try Self.withPairing(manifest) { mp, mN in
+                        try onSession { err, len in rs_session_mount_image(session, ip, iN, tp, tN, mp, mN, err, len) }
+                    }
+                }
+            }
+        } catch {
+            // Was it the image or just the connection?
+            if let session, rs_session_alive(session) == 0 {
+                closeSession()
+                throw DeviceError(message: "Verbindung beim Mounten abgebrochen", code: RS_ERR_TUNNEL)
+            }
+            throw error
         }
     }
 
@@ -171,10 +207,15 @@ final class DeviceLink: @unchecked Sendable {
         try Self.call { err, len in rs_session_clear_location(session, err, len) }
     }
 
+    private func setOpen(_ on: Bool) {
+        stateLock.lock(); open = on; stateLock.unlock()
+    }
+
     func closeSession() {
         if let s = session {
             rs_session_close(s)
             session = nil
+            setOpen(false)
         }
     }
 
@@ -182,35 +223,33 @@ final class DeviceLink: @unchecked Sendable {
         stateLock.lock(); dead = true; stateLock.unlock()
     }
 
-    // MARK: - Heartbeat (own thread, own connection)
+    // MARK: - Heartbeat (own thread, same tunnel)
 
+    /// Its failures never end the link; the location requests notice a dead tunnel themselves.
     func startHeartbeat() {
         heartbeatLock.lock(); defer { heartbeatLock.unlock() }
         guard heartbeatThread == nil else { return }
         heartbeatStop = false
-        let ip = self.ip, pairing = self.pairing, manual = self.rpPortOverride
         let t = Thread { [weak self] in
             var failures = 0
             while self?.shouldRunHeartbeat() == true {
-                var hb: OpaquePointer?
-                do {
-                    try Self.connecting(ip: ip, manual: manual) { port in
-                        try Self.withPairing(pairing) { p, n in
-                            try Self.call { err, len in rs_heartbeat_open(ip, port, p, n, &hb, err, len) }
-                        }
-                    }
-                    failures = 0
+                if let current = self?.newHeartbeat() {
                     var interval: UInt64 = 15
-                    while self?.shouldRunHeartbeat() == true {
-                        try Self.call { err, len in rs_heartbeat_tick(hb, &interval, err, len) }
+                    do {
+                        while self?.shouldRunHeartbeat() == true {
+                            try Self.call { err, len in rs_heartbeat_tick(current, &interval, err, len) }
+                            failures = 0
+                        }
+                    } catch {
+                        failures += 1
+                        if failures == 1 { self?.onLog?("Heartbeat: \(error.localizedDescription)") }
                     }
-                } catch {
+                    rs_heartbeat_close(current)
+                } else {
                     failures += 1
-                    self?.onLog?("Heartbeat: \(error.localizedDescription)")
                 }
-                if let hb { rs_heartbeat_close(hb) }
                 // Back off but keep trying for as long as the link lives.
-                let wait = min(30.0, Double(failures) * 3)
+                let wait = min(60.0, Double(failures) * 5)
                 var waited = 0.0
                 while waited < wait, self?.shouldRunHeartbeat() == true {
                     Thread.sleep(forTimeInterval: 0.5)
@@ -222,6 +261,15 @@ final class DeviceLink: @unchecked Sendable {
         t.qualityOfService = .utility
         heartbeatThread = t
         t.start()
+    }
+
+    private func newHeartbeat() -> OpaquePointer? {
+        queue.sync {
+            guard let session, !isDead else { return nil }
+            var hb: OpaquePointer?
+            try? Self.call { err, len in rs_session_heartbeat(session, &hb, err, len) }
+            return hb
+        }
     }
 
     private func shouldRunHeartbeat() -> Bool {
@@ -236,35 +284,10 @@ final class DeviceLink: @unchecked Sendable {
         heartbeatLock.unlock()
     }
 
-    // MARK: - Developer disk image (one-shot, no session needed)
-
-    static func ddiMounted(ip: String, pairing: Data, rpPortOverride: UInt16 = 0) throws -> Bool {
-        rs_bridge_init(10)
-        var mounted: Int32 = 0
-        try connecting(ip: ip, manual: rpPortOverride) { port in
-            try withPairing(pairing) { p, n in
-                try call { err, len in rs_ddi_status(ip, port, p, n, &mounted, err, len) }
-            }
-        }
-        return mounted != 0
-    }
-
-    static func mountDDI(ip: String, pairing: Data, rpPortOverride: UInt16 = 0,
-                         image: Data, trustCache: Data, manifest: Data) throws {
-        rs_bridge_init(60)
-        defer { rs_bridge_init(10) }
-        try connecting(ip: ip, manual: rpPortOverride) { port in
-            try withPairing(pairing) { p, n in
-                try withPairing(image) { ip_, iN in
-                    try withPairing(trustCache) { tp, tN in
-                        try withPairing(manifest) { mp, mN in
-                            try call { err, len in
-                                rs_ddi_mount(ip, port, p, n, ip_, iN, tp, tN, mp, mN, err, len)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /// Ends this link for good. The session closes once the running call is back.
+    func giveUp() {
+        stopHeartbeat()
+        markDead()
+        queue.async { [self] in closeSession() }
     }
 }

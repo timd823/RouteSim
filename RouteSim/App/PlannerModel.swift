@@ -55,6 +55,8 @@ final class PlannerModel: ObservableObject {
     @Published var message: String?
 
     private var lastTravel: PlanMode = .walking
+    /// Name of the imported GPX track that `preview` shows.
+    private var track: String?
     private var work: Task<Void, Never>?
     private var roads: Task<Void, Never>?
 
@@ -74,10 +76,17 @@ final class PlannerModel: ObservableObject {
 
     func select(_ new: PlanMode) {
         guard new != mode else { return }
+        // A track from a file stays; only how it is travelled changes.
+        let kept = track.flatMap { name in new == .fixed ? nil : preview.map { (name, $0) } }
         mode = new
         if new != .fixed { lastTravel = new }
         picking = .none
         discard()
+        if let (name, plan) = kept, let travel = new.travel {
+            track = name
+            preview = RoutePlan(name: plan.name, mode: travel, path: plan.path, stops: plan.stations,
+                                startName: plan.startName, endName: plan.endName)
+        }
     }
 
     func set(_ place: Place, as target: PickTarget) {
@@ -94,17 +103,18 @@ final class PlannerModel: ObservableObject {
         discard()
     }
 
-    private var taps = 0
-
-    func place(_ c: Coordinate) async {
-        let target = picking
-        if target != .waypoint { picking = .none }
-        taps += 1
-        let tap = taps
-        let name = await RoutePlanner.reverseName(c)
-        // Tapped somewhere else while the name was loading: the newer tap counts.
-        guard target == .waypoint || tap == taps else { return }
-        set(Place(name: name, coordinate: c), as: target)
+    /// A tap on the map. It counts at once, the name follows (or not, without internet).
+    func place(_ c: Coordinate) {
+        let place = Place(name: String(format: "%.4f, %.4f", c.latitude, c.longitude), coordinate: c)
+        set(place, as: picking)
+        Task {
+            let name = await RoutePlanner.reverseName(c)
+            func named(_ p: inout Place?) { if p?.id == place.id { p?.name = name } }
+            named(&fixedPlace)
+            named(&start)
+            named(&destination)
+            if let i = waypoints.firstIndex(where: { $0.id == place.id }) { waypoints[i].name = name }
+        }
     }
 
     func swap() {
@@ -151,6 +161,7 @@ final class PlannerModel: ObservableObject {
         busy = false
         loadingRoads = false
         preview = nil
+        track = nil
         trainOptions = []
         message = nil
     }
@@ -163,12 +174,13 @@ final class PlannerModel: ObservableObject {
             return fixedPlace.map { SavedTrip(name: $0.name, mode: nil, start: nil, destination: $0.saved) }
         }
         guard let start, let destination, let preview else { return nil }
-        let name = travel == .train ? preview.name : "\(start.name) → \(destination.name)"
+        let name = track ?? (travel == .train ? preview.name : "\(start.name) → \(destination.name)")
         return SavedTrip(name: name, mode: travel, start: start.saved, destination: destination.saved,
-                         waypoints: waypoints.map(\.saved), followStreets: followStreets, plan: preview)
+                         waypoints: waypoints.map(\.saved), followStreets: followStreets, plan: preview,
+                         track: track == nil ? nil : true)
     }
 
-    func load(_ trip: SavedTrip, settings: AppSettings) {
+    func load(_ trip: SavedTrip, settings: AppSettings, roadsLoaded: @escaping (SavedTrip) -> Void) {
         mode = PlanMode(trip.mode)
         picking = .none
         discard()
@@ -182,6 +194,11 @@ final class PlannerModel: ObservableObject {
         followStreets = trip.followStreets
         // That train is gone; look for the next one.
         if !(settings.trainTimetable && Self.departed(trip.plan)) { preview = trip.plan }
+        if trip.track == true { track = trip.name }
+        // Saved without limits, for example because the service was down.
+        if trip.mode == .driving, trip.followStreets, settings.speedLimits, let plan = trip.plan, plan.speedZones == nil {
+            loadRoads(plan, roadsLoaded)
+        }
     }
 
     private static func departed(_ plan: RoutePlan?) -> Bool {
@@ -270,7 +287,9 @@ final class PlannerModel: ObservableObject {
             waypoints = []
             start = Place(name: "GPX Start", coordinate: path.points.first!)
             destination = Place(name: "GPX Ziel", coordinate: path.points.last!)
-            preview = RoutePlan(name: parsed.name ?? "GPX-Route", mode: mode.travel ?? .walking, path: path, stops: stops)
+            let name = parsed.name ?? url.deletingPathExtension().lastPathComponent
+            track = name
+            preview = RoutePlan(name: name, mode: mode.travel ?? .walking, path: path, stops: stops)
             message = "GPX geladen: \(String(format: "%.1f", locale: .current, path.length / 1000)) km, \(stops.count) Halte"
         } catch {
             message = error.localizedDescription

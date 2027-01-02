@@ -3,7 +3,7 @@ import AppIntents
 import Foundation
 
 /// Live Activity of a running car or train drive. Compiled into the app and the widget extension.
-struct DriveActivityAttributes: ActivityAttributes {
+struct DriveActivityAttributes: ActivityAttributes, Equatable {
     struct ContentState: Codable, Hashable {
         var speed: Int
         /// km/h, nil when unknown.

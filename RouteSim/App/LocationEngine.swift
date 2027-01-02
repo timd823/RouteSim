@@ -52,8 +52,16 @@ final class LocationEngine: ObservableObject {
         didSet {
             simulator?.userBrake = braking
             updateLiveActivity()
+            if let simulator { saveProgress(simulator) }
         }
     }
+    /// The route that starts by itself after this one.
+    @Published private(set) var next: RoutePlan?
+    /// Help with connecting over mobile data.
+    @Published private(set) var mobileStep: MobileDataGuide.Step?
+    /// After Stop: the iPhone has not confirmed that the real location is back.
+    @Published private(set) var clearProblem = false
+    @Published private(set) var permissionDenied = false
 
     var isRunning: Bool { activity != .idle }
 
@@ -67,31 +75,60 @@ final class LocationEngine: ObservableObject {
 
     /// Speed in km/h that iOS hands to apps right now; nil when it reports none.
     var reportedSpeedKmh: Double? {
-        guard let r = reported, r.speed >= 0, Date().timeIntervalSince(reportedAt) < 15 else { return nil }
+        guard let r = reported, r.speed >= 0, steadyTime() - reportedAt < 15 else { return nil }
         return r.speed * 3.6
     }
 
     private(set) var settings: AppSettings
     private let keeper = BackgroundKeeper()
+    private let journal = Journal()
     /// Pairing needs the app awake in the background as well, with or without a simulation.
     private var backgroundHeld = false
     private var link: DeviceLink?
     private var loop: Task<Void, Never>?
     private var loopID = 0
+    private var attemptSince = 0.0
+    /// The current wait of the loop, and whether to skip the next one.
+    private var pause: Task<Void, Never>?
+    private var woken = false
+    /// Setting back the real location after Stop. Nothing new is sent before that is over.
+    private var clearing: Task<Void, Never>?
     private var simulator: MotionSimulator?
     private var fixed: Coordinate?
     private var failures = 0
-    private var lostSince: Date?
+    /// The last attempt did not even get a tunnel (and not just an answer of a service).
+    private var tunnelFailed = false
+    private var unanswered = 0
+    private var vpnWaits = 0
+    private var lostSince: Double?
     private var notifiedLoss = false
-    private var lastIntentSave = Date.distantPast
-    private var lastStep = Date()
-    private var reportedAt = Date.distantPast
+    private var savedProgress: SimulationIntent.Progress?
+    private var progressSavedAt = 0.0
+    private var guide = MobileDataGuide()
+    private var network = NetworkWatch.Kind.unknown
+
+    // Every time below is steadyTime().
+    private var lastStep = 0.0
+    private var lastTurn = 0.0
+    private var lastSent = 0.0
+    private var lastCheck = 0.0
+    private var reportedAt = -Double.infinity
+    private var finishedAt: Double?
+    /// Sends this often soon after a new connection: the end of the old one may arrive late.
+    private var settling = 0
+
     // Sending the speed (see MotionFeed).
     private var feed = MotionFeed()
     private var motionFailures = 0
-    /// This run goes on without speed because the iPhone did not accept or apply it.
-    private var motionOff = false
-    private var unconfirmedSince: Date?
+    /// Until then it goes on without speed because the iPhone did not accept or apply it.
+    private var motionOffUntil = -Double.infinity
+    /// A location for good goes through the plain service; the lasting one was not applied.
+    private var plainOnly = false
+    /// The location stays on the iPhone without an open connection.
+    private var isLasting = false
+    private var unconfirmedSince: Double?
+    private var mismatches = 0
+
     private let live = DriveLiveActivity()
     private var times: TravelTimes?
     /// The way `times` belongs to.
@@ -101,18 +138,37 @@ final class LocationEngine: ObservableObject {
 
     init(settings: AppSettings) {
         self.settings = settings
+        log = journal.load()
+        permissionDenied = keeper.permissionDenied
         keeper.onReportedLocation = { [weak self] loc in
-            Task { @MainActor in
-                self?.reported = loc
-                self?.reportedAt = Date()
-            }
+            Task { @MainActor in self?.received(loc) }
+        }
+        keeper.onPermission = { [weak self] in
+            Task { @MainActor in self?.permissionDenied = self?.keeper.permissionDenied ?? false }
         }
         keeper.onLog = { [weak self] msg in
             Task { @MainActor in self?.append(msg) }
         }
-        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            // The intent stays saved, so the next launch can resume it.
+        NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.terminating() }
         }
+    }
+
+    /// The intent stays saved, so the next launch continues.
+    private func terminating() {
+        guard isRunning else { return }
+        if let simulator { saveProgress(simulator, always: true) }
+        append("RouteSim wird beendet")
+        if settings.notifyOnConnectionLoss { Sentinel.fire() }
+    }
+
+    private func received(_ location: CLLocation) {
+        reported = location
+        reportedAt = steadyTime()
+        guard isRunning, connection == .connected, stands, !isConfirmed, location.horizontalAccuracy >= 0,
+              location.horizontalAccuracy < 200, steadyTime() - lastSent > 2 else { return }
+        // iOS shows another place although ours was accepted: send it again right away.
+        wake()
     }
 
     func apply(settings new: AppSettings) {
@@ -123,6 +179,7 @@ final class LocationEngine: ObservableObject {
         if motionChanged { resetMotion() }
         if audioChanged { keeper.setAudio(new.backgroundAudio || backgroundHeld) }
         if ipChanged { dropLink(reason: "Geräte-IP geändert") }
+        if !new.notifyOnConnectionLoss { Sentinel.off() }
         if let sim = simulator, let mode = plan?.mode {
             var p = new.profile(for: mode)
             p.cruiseKmh = sim.profile.cruiseKmh
@@ -130,17 +187,15 @@ final class LocationEngine: ObservableObject {
                 sim.update(profile: p)
                 recomputeTimes()
             }
-            sim.endBehavior = new.endBehavior
+            sim.endBehavior = next == nil ? new.endBehavior : .stay
             if !new.trainTimetable { sim.leaveTimetable() }
         }
         startLiveActivityIfNeeded()
     }
 
     func append(_ line: String) {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        log.append("\(f.string(from: Date()))  \(line)")
-        if log.count > 300 { log.removeFirst(log.count - 300) }
+        log.append(journal.add(line))
+        if log.count > Journal.limit { log.removeFirst(log.count - Journal.limit) }
     }
 
     // MARK: - Control
@@ -151,35 +206,56 @@ final class LocationEngine: ObservableObject {
         plan = nil
         sample = nil
         braking = false
+        next = nil
         fixed = c
         activity = .fixed(c)
         live.end()
         recomputeTimes()
-        SimulationIntent(kind: .fixed, fixed: c, plan: nil).save()
+        resetMotion()
+        SimulationIntent.clearNeeded = false
+        clearProblem = false
+        SimulationIntent(kind: .fixed, fixed: c).save()
         append(String(format: "Fester Standort %.5f, %.5f", c.latitude, c.longitude))
         ensureLoop()
     }
 
-    func startRoute(_ rawPlan: RoutePlan, progress: Double = 0) {
+    /// `then`: a route that follows by itself, so that nothing jumps (first to the station, then
+    /// the train). `progress`: goes on after a restart of the app.
+    func startRoute(_ rawPlan: RoutePlan, then following: RoutePlan? = nil, progress: SimulationIntent.Progress? = nil) {
         var newPlan = settings.applied(to: rawPlan)
         guard newPlan.path.points.count >= 2 else { return }
         // A train from the history that has long arrived: same journey, starting now.
-        if progress == 0, let t = newPlan.timetable, t.arrival < Date() { newPlan = newPlan.departing(at: Date()) }
+        if progress == nil, let t = newPlan.timetable, t.arrival < Date() { newPlan = newPlan.departing(at: Date()) }
         let sim = MotionSimulator(plan: newPlan, profile: settings.profile(for: newPlan),
-                                  endBehavior: settings.endBehavior, followTimetable: settings.trainTimetable)
-        // On the timetable the clock says where the train is.
-        if progress > 0 && !sim.followsTimetable { sim.seek(fraction: progress) }
-        braking = false
+                                  endBehavior: following == nil ? settings.endBehavior : .stay,
+                                  followTimetable: settings.trainTimetable)
+        // Goes on exactly where the iPhone stands. A train is late then, but it does not jump.
+        if let progress {
+            sim.seek(fraction: progress.current, returning: progress.returning, keepTimetable: true)
+            // It had arrived and stayed. What the settings say by now is for the next drive.
+            if progress.fraction >= 1 {
+                sim.endBehavior = .stay
+                sim.advance(1)
+            }
+        }
+        simulator = nil
+        braking = progress?.paused ?? false
+        sim.userBrake = braking
         simulator = sim
         plan = newPlan
+        next = following
         fixed = nil
         resetMotion()
         sample = sim.currentSample()
+        finishedAt = nil
         activity = .route(newPlan.name)
-        lastStep = Date()
-        SimulationIntent(kind: .route, fixed: nil, plan: newPlan, progress: progress).save()
+        lastStep = steadyTime()
+        SimulationIntent.clearNeeded = false
+        clearProblem = false
+        SimulationIntent(kind: .route, plan: newPlan, next: following).save()
+        saveProgress(sim, always: true)
         append("Route gestartet: \(newPlan.name) (\(String(format: "%.1f", newPlan.length / 1000)) km, \(newPlan.stations.count) Halte, \(newPlan.signalCount) Ampeln\(sim.followsTimetable ? ", nach Fahrplan" : ""))")
-        live.end()
+        if progress == nil { live.end() }
         recomputeTimes()
         startLiveActivityIfNeeded()
         ensureLoop()
@@ -190,6 +266,7 @@ final class LocationEngine: ObservableObject {
         let new = settings.applied(to: rawPlan)
         guard let sim = simulator, plan?.path == new.path, sim.adopt(new) else { return }
         plan = new
+        SimulationIntent(kind: .route, plan: new, next: next).save()
         sim.update(profile: settings.profile(for: new))
         append("Tempolimits übernommen (\(new.speedZones?.count ?? 0) Abschnitte, \(new.signalCount) Ampeln)")
         recomputeTimes()
@@ -198,7 +275,7 @@ final class LocationEngine: ObservableObject {
     /// Does not wait for the departure: the whole timetable moves, the train stays as fast as the real one.
     func departNow() {
         guard let plan, simulator?.followsTimetable == true else { return }
-        startRoute(plan.departing(at: Date()))
+        startRoute(plan.departing(at: Date()), then: next)
     }
 
     func setCruise(_ kmh: Double) {
@@ -244,8 +321,11 @@ final class LocationEngine: ObservableObject {
     /// Standing at a red light, not at a station.
     var isAtSignal: Bool {
         guard let s = sample, s.phase == .dwelling else { return false }
-        return plan?.stops.contains { $0.isSignal && abs($0.distance - s.distanceTravelled) < 10 } ?? false
+        return simulator?.plan.stops.contains { $0.isSignal && abs($0.distance - s.distanceTravelled) < 10 } ?? false
     }
+
+    /// Where it is going; on the way back that is the start.
+    var destinationName: String? { simulator?.isReturning == true ? plan?.startName ?? "Start" : plan?.endName }
 
     private func updateArrival() {
         guard let s = sample, let plan, s.phase != .finished, s.lap == 0 else {
@@ -274,7 +354,7 @@ final class LocationEngine: ObservableObject {
     }
 
     private var liveState: DriveActivityAttributes.ContentState? {
-        guard let plan, let s = sample else { return nil }
+        guard plan != nil, let s = sample else { return nil }
         let total = s.distanceTravelled + s.distanceRemaining
         let status: String
         if connection != .connected { status = connection == .connecting ? "Verbinde…" : "Keine Verbindung" } else {
@@ -289,7 +369,7 @@ final class LocationEngine: ObservableObject {
         }
         let limit = s.speedLimit.flatMap { $0 < SpeedZone.unlimited ? Int($0) : nil }
         return .init(speed: Int(s.speedKmh.rounded()), limit: limit, status: status,
-                     next: nextStation?.name ?? plan.endName ?? "Ziel", nextArrival: nextStation == nil ? nil : nextArrival,
+                     next: nextStation?.name ?? destinationName ?? "Ziel", nextArrival: nextStation == nil ? nil : nextArrival,
                      arrival: arrival, progress: total > 0 ? s.distanceTravelled / total : 0,
                      paused: braking, finished: s.phase == .finished)
     }
@@ -301,8 +381,11 @@ final class LocationEngine: ObservableObject {
             return
         }
         // Swiped away: do not bring it back during this drive.
-        guard !live.isActive, !live.wasDismissed, UIApplication.shared.applicationState != .background else { return }
-        live.start(DriveActivityAttributes(isTrain: plan.mode == .train, destination: plan.endName ?? "Ziel"), state: state)
+        guard !live.isActive, !live.wasDismissed else { return }
+        let attributes = DriveActivityAttributes(isTrain: plan.mode == .train, destination: plan.endName ?? "Ziel")
+        if live.adopt(attributes) { return live.update(state) }
+        guard UIApplication.shared.applicationState != .background else { return }
+        live.start(attributes, state: state)
     }
 
     private func updateLiveActivity() {
@@ -314,70 +397,124 @@ final class LocationEngine: ObservableObject {
         loop?.cancel()
         loop = nil
         loopID += 1
+        pause?.cancel()
         let old = link
         link = nil
         activity = .idle
+        connection = .idle
         simulator = nil
         plan = nil
+        next = nil
         sample = nil
         fixed = nil
         braking = false
         setup = nil
+        failures = 0
+        tunnelFailed = false
+        lostSince = nil
+        notifiedLoss = false
+        updateGuide()
         live.end()
         recomputeTimes()
         SimulationIntent.clear()
-        if !backgroundHeld { keeper.stop() }
-        var cleared = false
-        if let old {
-            old.stopHeartbeat()
-            cleared = (try? await old.perform(timeout: 15) { try $0.clearLocation() }) != nil
-            old.markDead()
+        SimulationIntent.lastAlive = nil
+        SimulationIntent.clearNeeded = true
+        Sentinel.off()
+        await clear(using: old)
+    }
+
+    /// Sets back the real location. A start in the meantime waits for it, otherwise the late
+    /// answer could hit the new location.
+    private func clear(using old: DeviceLink?) async {
+        let previous = clearing
+        let task = Task {
+            await previous?.value
+            var cleared = false
+            if let old {
+                if old.hasTunnel { cleared = (try? await old.perform(timeout: 40) { try $0.clearLocation() }) != nil }
+                old.giveUp()
+            }
+            if !cleared, !isRunning, LocalDevVPN.isUp(ip: settings.deviceIP) || !LocalDevVPN.isResponsible(for: settings.deviceIP),
+               let fresh = newLink() {
+                // Fresh connection just for clearing, so the real location really comes back.
+                cleared = (try? await fresh.perform(timeout: 45) { try $0.clearLocation() }) != nil
+                fresh.giveUp()
+            }
+            finishClearing(cleared)
         }
-        if !cleared, let pairing = PairingStore.load() {
-            // Fresh connection just for clearing, so the real location really comes back.
-            let fresh = DeviceLink(ip: settings.deviceIP, pairing: pairing, rpPortOverride: settings.rpPort)
-            cleared = (try? await fresh.perform(timeout: 25) { try $0.clearLocation() }) != nil
-            fresh.markDead()
-        }
+        clearing = task
+        await task.value
+        if clearing == task { clearing = nil }
+    }
+
+    private func finishClearing(_ cleared: Bool) {
         // Something new may have been started in the meantime.
         guard !isRunning else { return }
+        if cleared { SimulationIntent.clearNeeded = false }
+        clearProblem = !cleared
         simulated = nil
-        connection = .idle
-        lostSince = nil
-        append(cleared ? "Gestoppt – echter Standort ist zurück." : "Gestoppt – Zurücksetzen nicht bestätigt (LocalDevVPN an?). Starte das iPhone notfalls neu.")
+        if !backgroundHeld { keeper.stop() }
+        append(cleared ? "Gestoppt – echter Standort ist zurück."
+                       : "Gestoppt – Zurücksetzen nicht bestätigt (LocalDevVPN an?). RouteSim versucht es weiter, sobald es geht.")
         lastError = cleared ? nil : "Echter Standort nicht bestätigt zurückgesetzt."
+    }
+
+    /// Also for the button "Echten Standort wiederherstellen".
+    func restoreRealLocation() async {
+        guard !isRunning else { return }
+        SimulationIntent.clear()
+        SimulationIntent.clearNeeded = true
+        await clear(using: nil)
+    }
+
+    /// After a Stop that the iPhone could not confirm: try again when something has changed.
+    private func retryClearing() {
+        guard !isRunning, clearing == nil, SimulationIntent.clearNeeded else { return }
+        clearProblem = true
+        guard LocalDevVPN.isUp(ip: settings.deviceIP) || !LocalDevVPN.isResponsible(for: settings.deviceIP) else { return }
+        Task { await clear(using: nil) }
     }
 
     /// Called at launch: continue whatever was running before iOS ended the app.
     func resumeIfNeeded() {
-        guard settings.autoResume, !isRunning, let intent = SimulationIntent.load() else { return }
+        if let alive = SimulationIntent.lastAlive, SimulationIntent.load() != nil {
+            append("RouteSim war beendet, zuletzt aktiv \(alive.formatted(date: .abbreviated, time: .standard))")
+        }
+        guard !isRunning else { return }
+        guard let intent = SimulationIntent.load() else { return retryClearing() }
+        guard settings.autoResume else {
+            // The iPhone may still hold the location; the map offers to set it back.
+            clearProblem = true
+            return
+        }
         switch intent.kind {
         case .fixed:
             if let c = intent.fixed { append("Setze letzte Sitzung fort"); startFixed(c) }
         case .route:
             if let p = intent.plan {
                 append("Setze letzte Route fort")
-                startRoute(p, progress: intent.progress)
+                startRoute(p, then: intent.next, progress: SimulationIntent.Progress.load())
             }
         }
     }
 
-    /// Re-establishes the connection right away (e.g. after the app returns to the foreground).
-    func nudge() {
-        guard isRunning else { return }
+    /// Something has changed (the app is in front again, the VPN came up): do not wait any longer.
+    /// `restart` also gives up an attempt that is still waiting for an answer.
+    func nudge(restart: Bool = false) {
+        guard isRunning else { return retryClearing() }
         startLiveActivityIfNeeded()
         guard !mounting else { return }
         if connection != .connected {
-            // Do not sit out the pause between two attempts.
-            loop?.cancel()
-            loop = nil
             failures = 0
-            link?.stopHeartbeat()
-            link?.markDead()
-            link = nil
-            connection = .connecting
-        } else if link?.isDead == true {
-            link = nil
+            vpnWaits = 0
+            if restart, link?.hasTunnel != true, steadyTime() - attemptSince > 2 {
+                loop?.cancel()
+                loop = nil
+                pause?.cancel()
+                link?.giveUp()
+                link = nil
+                connection = .connecting
+            }
         }
         ensureLoop()
     }
@@ -385,7 +522,17 @@ final class LocationEngine: ObservableObject {
     /// Standing somewhere for good: the next drive can start here without stopping first.
     var canContinueFromHere: Bool {
         if case .fixed = activity { return true }
-        return sample?.phase == .finished
+        return sample?.phase == .finished && next == nil
+    }
+
+    /// Where the iPhone is or will be as soon as it is connected.
+    var place: Coordinate? { fixed ?? sample?.coordinate ?? simulated }
+
+    /// Stands at one place until the user does something else.
+    private var stands: Bool {
+        guard simulator != nil else { return true }
+        // The last piece of the route is over by now.
+        return next == nil && finishedAt.map { steadyTime() - $0 > feed.lookahead + 2 } ?? false
     }
 
     /// iOS is still going to ask for the location permission.
@@ -406,23 +553,44 @@ final class LocationEngine: ObservableObject {
     /// (it stays inside the iPhone); if it did not, connect again right away.
     func networkChanged(to network: NetworkWatch.Kind, first: Bool) {
         append("Netz: \(network.title)")
+        self.network = network
+        updateGuide()
         guard !first else { return }
         RemotePairingPort.reset()
-        if isRunning && connection != .connected { nudge() }
+        if connection != .connected { nudge(restart: true) }
+    }
+
+    private func updateGuide() {
+        let kind: MobileDataGuide.Network = network == .cellular ? .cellular : (network == .wifi ? .wifi : .none)
+        let vpn = !LocalDevVPN.isResponsible(for: settings.deviceIP) || LocalDevVPN.isUp(ip: settings.deviceIP)
+        guard guide.update(running: isRunning && (vpn || network != .cellular), connected: connection == .connected, tried: tunnelFailed && vpn, network: kind) else { return }
+        mobileStep = guide.step
+        switch guide.step {
+        case .switchOn:
+            append("Verbunden – mobile Daten können wieder an")
+            notify(title: "RouteSim ist verbunden", body: "Du kannst die mobilen Daten jetzt wieder einschalten.", onlyInBackground: true)
+        case .done:
+            append("Mobile Daten sind wieder an, die Verbindung steht")
+            Task {
+                try? await Task.sleep(for: .seconds(6))
+                guide.finish()
+                mobileStep = guide.step
+            }
+        default: break
+        }
     }
 
     /// A different pairing is stored now: reconnect with it if a simulation runs.
     func pairingChanged() {
         RemotePairingPort.reset()
         dropLink(reason: "andere Kopplung")
-        failures = 0
-        nudge()
+        nudge(restart: true)
     }
 
     /// First connection with a fresh pairing; returns what to tell the user.
     func connectAfterPairing() async -> String {
         // Let iOS finish saving its side of the pairing.
-        await sleep(seconds: 1.5)
+        try? await Task.sleep(for: .seconds(1.5))
         for attempt in 1...3 {
             if var mounted = await checkDDI() {
                 if !mounted && settings.autoMountDDI { mounted = await mountDDI { _ in } }
@@ -430,7 +598,7 @@ final class LocationEngine: ObservableObject {
                     ? "Verbindung klappt. Du kannst auf der Karte loslegen."
                     : "Verbindung klappt. Es fehlt noch das Developer Disk Image: im Tab „Verbindung“ auf „Herunterladen & mounten“ tippen."
             }
-            if attempt < 3 { await sleep(seconds: 2) }
+            if attempt < 3 { try? await Task.sleep(for: .seconds(2)) }
         }
         return "Gekoppelt, aber die Verbindung klappt noch nicht: \(lastError ?? "unbekannter Fehler"). Ist LocalDevVPN an? Danach „Verbindung testen“ tippen."
     }
@@ -439,115 +607,174 @@ final class LocationEngine: ObservableObject {
 
     private func ensureLoop() {
         keeper.start(audio: settings.backgroundAudio || backgroundHeld)
-        if loop == nil {
-            loopID += 1
-            let id = loopID
-            loop = Task { [weak self] in await self?.run(id: id) }
-        }
+        guard loop == nil else { return wake() }
+        loopID += 1
+        let id = loopID
+        loop = Task { [weak self] in await self?.run(id: id) }
+    }
+
+    /// Waits, unless something happens before.
+    private func sleep(seconds: Double) async {
+        if woken || Task.isCancelled { woken = false; return }
+        #if targetEnvironment(simulator)
+        let wait = max(0, seconds) / SimulatedPhone.timeLapse
+        #else
+        let wait = max(0, seconds)
+        #endif
+        let task = Task { _ = try? await Task.sleep(for: .seconds(wait)) }
+        pause = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if pause == task { pause = nil }
+        woken = false
+    }
+
+    private func wake() {
+        woken = true
+        pause?.cancel()
     }
 
     private func resetMotion() {
         feed = MotionFeed(lookahead: max(8, settings.updateInterval * 2 + 2))
         motionFailures = 0
-        motionOff = false
+        motionOffUntil = -.infinity
+        plainOnly = false
         unconfirmedSince = nil
+        mismatches = 0
     }
 
-    private func disableMotion(_ reason: String) {
-        motionOff = true
+    private func disableMotion(_ reason: String, forGood: Bool = false) {
+        motionOffUntil = forGood ? .infinity : steadyTime() + 300
+        motionFailures = 0
         feed.reset()
-        append("Tempo wird nicht mitgesendet: \(reason). Der Standort läuft normal weiter.")
+        append("Tempo wird \(forGood ? "" : "vorerst ")nicht mitgesendet: \(reason). Der Standort läuft normal weiter.")
     }
 
     /// Sends where the device should be. On a route iOS also gets the speed, if it can take it.
-    private func send(_ target: Coordinate, over link: DeviceLink, timeout: TimeInterval) async throws {
-        var giveUp: String?
-        if let sim = simulator, settings.sendSpeed, !motionOff {
-            let now = Date().timeIntervalSinceReferenceDate
+    /// Returns false when it has to be tried again with the current position.
+    private func send(_ target: Coordinate, over link: DeviceLink, timeout: TimeInterval) async throws -> Bool {
+        try await link.perform(timeout: timeout) { try $0.openIfNeeded() }
+        var giveUp: (reason: String, forGood: Bool)?
+        if let sim = simulator, settings.sendSpeed, !stands, steadyTime() >= motionOffUntil {
+            let now = steadyTime()
             let current = sim.currentSample()
-            if connection == .connected && !feed.needsLeg(for: current, at: now) { return }
+            if connection == .connected && !feed.needsLeg(for: current, at: now) { return true }
             let leg = sim.leg(seconds: feed.lookahead)
             do {
-                try await link.perform(timeout: max(timeout, 12)) { try $0.play(leg) }
+                try await link.perform(timeout: 30) { try $0.play(leg) }
                 motionFailures = 0
-                feed.markSent(current, at: now)
-                return
-            } catch {
-                guard !Task.isCancelled else { throw error }
-                motionFailures += 1
-                if link.isDead { throw error }
-                feed.reset()
-                if (error as? DeviceError)?.code == DeviceError.noMotionCode {
-                    giveUp = "dieses iPhone bietet den Dienst nicht an (iOS 27 und ein aktuelles Developer Disk Image nötig)"
-                } else if motionFailures >= 3 {
-                    giveUp = error.localizedDescription
+                isLasting = false
+                lastSent = steadyTime()
+                // A new route may have been started during the request.
+                if sim === simulator {
+                    feed.markSent(current, at: now)
+                    saveProgress(sim, always: true, ahead: leg.isStandstill ? 0 : Polyline(leg.points).length)
                 }
+                return true
+            } catch {
+                guard !Task.isCancelled, link.hasTunnel else { throw error }
+                motionFailures += 1
+                if (error as? DeviceError)?.code == DeviceError.noMotionCode {
+                    giveUp = ("dieses iPhone bietet den Dienst nicht an (iOS 27 und ein aktuelles Developer Disk Image nötig)", true)
+                } else if motionFailures >= 4 {
+                    giveUp = (error.localizedDescription, false)
+                } else if motionFailures % 2 == 1, connection == .connected {
+                    // The device still drives the last piece. Time has passed, so send a new one.
+                    return false
+                }
+                feed.reset()
                 // The location itself matters more than the speed: send it the plain way.
             }
         }
-        try await link.perform(timeout: max(timeout, 8)) { try $0.setLocation(target.latitude, target.longitude) }
+        let lasting = stands && !plainOnly
+        isLasting = try await link.perform(timeout: 60) { try $0.setLocation(target.latitude, target.longitude, lasting: lasting) }
+        lastSent = steadyTime()
         // Only now is it clear that the connection is fine and just the speed is the problem.
-        if let giveUp { disableMotion(giveUp) }
+        if let giveUp { disableMotion(giveUp.reason, forGood: giveUp.forGood) }
+        return true
     }
 
-    /// Accepted by the iPhone but not visible to apps? Then go back to the plain way.
-    private func checkMotionArrives() {
-        guard simulator != nil, settings.sendSpeed, !motionOff, !isConfirmed,
-              let r = reported, r.horizontalAccuracy >= 0, r.horizontalAccuracy < 200, // not "approximate"
-              Date().timeIntervalSince(reportedAt) < 5 else {
+    /// Accepted by the iPhone but not visible to apps? Then try another way, in the same tunnel.
+    private func checkArrives(over link: DeviceLink) {
+        #if targetEnvironment(simulator)
+        // The simulator is too slow to follow a time-lapse.
+        if SimulatedPhone.timeLapse > 1 { return }
+        #endif
+        guard !isConfirmed, let r = reported, r.horizontalAccuracy >= 0, r.horizontalAccuracy < 200, // not "approximate"
+              steadyTime() - reportedAt < 5 else {
             unconfirmedSince = nil
+            if isConfirmed { mismatches = 0 }
             return
         }
-        let since = unconfirmedSince ?? Date()
+        let since = unconfirmedSince ?? steadyTime()
         unconfirmedSince = since
-        if Date().timeIntervalSince(since) > 20 {
-            unconfirmedSince = nil
+        guard steadyTime() - since > 20 else { return }
+        unconfirmedSince = nil
+        mismatches += 1
+        if simulator != nil, settings.sendSpeed, !stands, steadyTime() >= motionOffUntil {
             disableMotion("iOS hat die Fahrt nicht übernommen")
-            // A new connection starts with the plain service again.
-            dropLink(reason: "Standort ohne Tempo senden")
-            connection = .connecting
+        } else if isLasting {
+            plainOnly = true
+            append("iOS zeigt einen anderen Standort, nehme den einfachen Dienst")
+        } else if mismatches % 4 != 0 || network == .cellular {
+            append("iOS zeigt einen anderen Standort, öffne den Dienst neu")
+            Task { try? await link.perform(timeout: 30) { $0.resetServices() } }
+        } else {
+            dropLink(reason: "iOS übernimmt den Standort nicht")
         }
+        wake()
     }
 
-    private func dropLink(reason: String) {
-        link?.stopHeartbeat()
-        link?.markDead()
+    private func dropLink(reason: String?) {
+        link?.giveUp()
         link = nil
-        if isRunning { append("Verbindung neu aufbauen: \(reason)") }
+        isLasting = false
+        guard isRunning else { return }
+        if let reason { append("Verbindung neu aufbauen: \(reason)") }
+        if connection == .connected { connection = .connecting }
+    }
+
+    private func newLink() -> DeviceLink? {
+        guard let pairing = PairingStore.load() else { return nil }
+        let l = DeviceLink(ip: settings.deviceIP, pairing: pairing, rpPortOverride: settings.rpPort)
+        l.onLog = { [weak self] msg in Task { @MainActor in self?.append(msg) } }
+        return l
     }
 
     private func currentLink() -> DeviceLink? {
         if let l = link, !l.isDead { return l }
-        guard let pairing = PairingStore.load() else { return nil }
-        let l = DeviceLink(ip: settings.deviceIP, pairing: pairing, rpPortOverride: settings.rpPort)
-        l.onLog = { [weak self] msg in Task { @MainActor in self?.append(msg) } }
-        link = l
-        return l
+        link = newLink()
+        return link
     }
 
     private func run(id: Int) async {
         defer { if loopID == id { loop = nil } }
         // A stopped loop must never touch state again, even if a newer loop runs.
         func alive() -> Bool { !Task.isCancelled && loopID == id && isRunning }
+        while let clearing, alive() { await clearing.value; if self.clearing == clearing { self.clearing = nil } }
+        lastTurn = steadyTime()
+        lastStep = steadyTime()
         while alive() {
-            let started = Date()
-            guard let link = currentLink() else {
-                fail("Noch nicht gekoppelt (Tab „Verbindung“).")
-                await sleep(seconds: 3)
-                continue
-            }
+            let started = steadyTime()
+            housekeeping(at: started)
 
             // Where should the device be now?
             let target: Coordinate
             if let sim = simulator {
-                // Only advance while connected, so a dropout does not make the route jump.
-                let now = Date()
-                let dt = connection == .connected ? min(now.timeIntervalSince(lastStep), max(2, settings.updateInterval * 2)) : 0
-                lastStep = now
-                let s = dt > 0 ? sim.step(dt) : sim.currentSample()
+                // Only advance while connected, so a dropout does not make the route jump. After a
+                // pause of the app go along as far as the device has driven on its own, no further.
+                let dt = connection == .connected ? min(started - lastStep, max(2, settings.updateInterval * 2, feed.coasting(at: lastStep))) : 0
+                lastStep = started
+                let s = dt > 0 ? sim.advance(dt) : sim.currentSample()
                 sample = s
                 target = s.coordinate
+                if !sim.isFinished { finishedAt = nil } else if finishedAt == nil { finishedAt = started }
                 saveProgress(sim)
+                if sim.isFinished, let following = next {
+                    // Too late for the train: take it as if it left now, so that nothing jumps.
+                    let late = following.timetable.map { $0.departure < Date() } ?? false
+                    startRoute(late ? following.departing(at: Date()) : following)
+                    continue
+                }
             } else if let f = fixed {
                 target = f
             } else {
@@ -557,78 +784,154 @@ final class LocationEngine: ObservableObject {
             updateArrival()
             updateLiveActivity()
 
+            guard let link = currentLink() else {
+                fail("Noch nicht gekoppelt (Tab „Verbindung“).")
+                await sleep(seconds: 3)
+                continue
+            }
             if connection != .connected && !connection.isProblem { connection = .connecting }
             let vpnOff = connection != .connected && LocalDevVPN.isResponsible(for: settings.deviceIP)
                 && !LocalDevVPN.isUp(ip: settings.deviceIP)
-            do {
-                try await send(target, over: link, timeout: failures == 0 && connection == .connected ? 6 : (vpnOff ? 8 : 30))
-                guard alive() else { break }
-                if connection != .connected {
-                    append("Verbunden mit \(settings.deviceIP), Port \(RemotePairingPort.lastDescription)")
-                    if notifiedLoss { notify(title: "RouteSim wieder verbunden", body: "Der simulierte Standort ist wieder aktiv.") }
-                }
-                connection = .connected
-                link.startHeartbeat()
-                simulated = target
-                checkMotionArrives()
-                failures = 0
-                lostSince = nil
-                notifiedLoss = false
-                lastError = nil
-            } catch {
-                guard alive() else { break }
-                if connection == .connected, let sim = simulator {
-                    // Without us the iPhone drives on to the end of the last leg; go along, so
-                    // the position does not jump back after the reconnect.
-                    let coast = feed.coasting(at: started.timeIntervalSinceReferenceDate)
-                    if coast > 0 { sample = sim.step(coast) }
-                }
-                feed.reset()
-                failures += 1
-                let msg = error.localizedDescription
-                fail(msg)
-                if (error as? DeviceError)?.code == DeviceError.timeout.code || failures >= 2 {
-                    dropLink(reason: msg)
-                }
-                connection = .reconnecting(attempt: failures, reason: msg)
-                if settings.autoMountDDI, !vpnOff, failures == 1 || failures % 6 == 0 {
-                    let mounted = await mountIfMissing()
-                    guard alive() else { break }
-                    if mounted {
-                        failures = 0
-                        dropLink(reason: "Disk Image ist jetzt gemountet")
-                        resetMotion()
-                        connection = .connecting
-                        continue
-                    }
-                }
-                if lostSince == nil { lostSince = Date() }
-                if let since = lostSince, Date().timeIntervalSince(since) > 15, !notifiedLoss, settings.notifyOnConnectionLoss {
-                    notifiedLoss = true
-                    notify(title: "RouteSim: Verbindung verloren",
-                           body: "Ist LocalDevVPN an? RouteSim versucht es weiter, bis du in der App auf Stopp tippst.")
-                }
-                // Exponential backoff, capped, never giving up.
-                await sleep(seconds: min(10, pow(1.6, Double(min(failures, 8)))))
+            if vpnOff, vpnWaits % 15 != 14 {
+                // Nothing to connect to. Just look often whether it is back.
+                vpnWaits += 1
+                fail("LocalDevVPN ist aus.")
+                updateGuide()
+                noteLoss()
+                await sleep(seconds: 2)
                 continue
             }
+            vpnWaits = vpnOff ? vpnWaits + 1 : 0
+            attemptSince = started
+            let sent: Bool
+            do {
+                sent = try await send(target, over: link, timeout: vpnOff ? 10 : 45)
+                guard alive() else { break }
+            } catch {
+                guard alive() else { break }
+                await failed(error, over: link, alive: alive)
+                continue
+            }
+            unanswered = 0
+            if sent { succeeded(at: target, over: link) }
 
             let interval: Double
-            if let sim = simulator {
-                interval = sim.isFinished ? settings.keepAliveInterval : settings.updateInterval
+            if !sent {
+                interval = 0.1
+            } else if settling > 0, stands {
+                settling -= 1
+                interval = 1.5
+            } else if stands {
+                // Held by the iPhone itself: asking rarely saves battery.
+                interval = isLasting && isConfirmed ? max(8, settings.keepAliveInterval) : settings.keepAliveInterval
             } else {
-                interval = settings.keepAliveInterval
+                interval = settings.updateInterval
             }
-            let spent = Date().timeIntervalSince(started)
-            await sleep(seconds: max(0.05, interval - spent))
+            await sleep(seconds: min(interval, max(0.05, interval - (steadyTime() - started))))
         }
     }
 
-    private func saveProgress(_ sim: MotionSimulator) {
-        guard Date().timeIntervalSince(lastIntentSave) > 10, let p = plan else { return }
-        lastIntentSave = Date()
-        let fraction = sim.routeLength > 0 ? (sim.currentSample().distanceTravelled / sim.routeLength) : 0
-        SimulationIntent(kind: .route, fixed: nil, plan: p, progress: fraction).save()
+    private func succeeded(at target: Coordinate, over link: DeviceLink) {
+        if connection != .connected {
+            append("Verbunden mit \(settings.deviceIP), Port \(RemotePairingPort.lastDescription), \(network.title)")
+            if notifiedLoss { notify(title: "RouteSim wieder verbunden", body: "Der simulierte Standort ist wieder aktiv.") }
+            settling = 3
+            lastStep = steadyTime()
+            connection = .connected
+        }
+        link.startHeartbeat()
+        // A new start during the request: its own turn follows right away.
+        if simulated != target { simulated = target }
+        checkArrives(over: link)
+        failures = 0
+        tunnelFailed = false
+        lostSince = nil
+        notifiedLoss = false
+        if lastError != nil { lastError = nil }
+        updateGuide()
+    }
+
+    private func failed(_ error: Error, over link: DeviceLink, alive: () -> Bool) async {
+        let wasConnected = connection == .connected
+        if wasConnected, (error as? DeviceError)?.isHarmless == true {
+            unanswered += 1
+            if unanswered == 1 { append("Der iPhone-Dienst antwortet gerade nicht, frage weiter nach") }
+            await sleep(seconds: 1)
+            return
+        }
+        if wasConnected, let sim = simulator {
+            // Without us the iPhone drives on to the end of the last leg; go along, so
+            // the position does not jump back after the reconnect.
+            let coast = feed.coasting(at: lastStep)
+            if coast > 0 { sample = sim.advance(coast) }
+        }
+        feed.reset()
+        failures += 1
+        let msg = error.localizedDescription
+        let tunnel = link.hasTunnel
+        tunnelFailed = !tunnel
+        fail(msg)
+        // Only the first time, otherwise nothing else is left in the log of a night.
+        if !tunnel || failures % 5 == 0 { dropLink(reason: failures == 1 ? msg : nil) }
+        connection = .reconnecting(attempt: failures, reason: msg)
+        updateGuide()
+        noteLoss()
+        // The services are missing without the disk image. Ask in the tunnel that is there.
+        if settings.autoMountDDI, tunnel, self.link === link, failures == 1 || failures % 6 == 0 {
+            let mounted = await mountIfMissing(over: link)
+            guard alive() else { return }
+            if mounted {
+                failures = 0
+                // Only a new tunnel knows the services that the image brings.
+                dropLink(reason: "Disk Image ist jetzt gemountet")
+                resetMotion()
+                connection = .connecting
+                return
+            }
+        }
+        // At once the first time, then more and more slowly, never giving up.
+        await sleep(seconds: wasConnected ? 0.2 : min(10, pow(1.6, Double(min(failures, 8)))))
+    }
+
+    /// Tells the user after a while without a connection.
+    private func noteLoss() {
+        let now = steadyTime()
+        let since = lostSince ?? now
+        lostSince = since
+        guard now - since > 15, !notifiedLoss, settings.notifyOnConnectionLoss else { return }
+        notifiedLoss = true
+        let vpn = LocalDevVPN.isUp(ip: settings.deviceIP) || !LocalDevVPN.isResponsible(for: settings.deviceIP)
+        let help = !vpn ? "LocalDevVPN ist aus, bitte einschalten."
+            : network == .cellular && tunnelFailed ? "Schalte die mobilen Daten kurz aus und wieder an, dann verbindet sich RouteSim neu."
+            : "RouteSim versucht es weiter, bis du in der App auf Stopp tippst."
+        notify(title: "RouteSim: Verbindung verloren", body: help)
+    }
+
+    /// Runs with every turn of the loop, does something only now and then.
+    private func housekeeping(at now: Double) {
+        if now - lastTurn > 90 {
+            append("iOS hatte RouteSim \(Int(now - lastTurn)) s lang angehalten")
+        }
+        lastTurn = now
+        guard now - lastCheck > 45 else { return }
+        lastCheck = now
+        SimulationIntent.lastAlive = Date()
+        keeper.check(locationIsStale: now - reportedAt > 120)
+        if settings.notifyOnConnectionLoss { Sentinel.extend() }
+    }
+
+    /// `ahead`: metres that the iPhone goes on by itself from here.
+    private func saveProgress(_ sim: MotionSimulator, always: Bool = false, ahead: Double? = nil) {
+        // Pausing has to be saved at once. While a piece is being driven, it was saved with it.
+        guard always || braking != savedProgress?.paused || steadyTime() - progressSavedAt > 10 else { return }
+        let s = sim.currentSample(), length = max(sim.routeLength, 1)
+        if ahead == nil, let last = savedProgress, !always, last.paused == braking, last.fraction == s.distanceTravelled / length { return }
+        let new = SimulationIntent.Progress(fraction: s.distanceTravelled / length, end: (s.distanceTravelled + (ahead ?? 0)) / length,
+                                            coast: ahead == nil ? 0 : feed.lookahead, at: Date(),
+                                            returning: sim.isReturning, paused: braking)
+        savedProgress = new
+        progressSavedAt = steadyTime()
+        new.save()
     }
 
     private func fail(_ msg: String) {
@@ -636,28 +939,31 @@ final class LocationEngine: ObservableObject {
         lastError = msg
     }
 
-    private func sleep(seconds: Double) async {
-        try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
-    }
-
-    private func notify(title: String, body: String) {
+    private func notify(title: String, body: String, onlyInBackground: Bool = false) {
+        if onlyInBackground, UIApplication.shared.applicationState == .active { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        // One place for all of them, otherwise they pile up over night.
+        let req = UNNotificationRequest(identifier: "routesim.connection", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
 
     // MARK: - Developer disk image
 
+    /// Work in the running tunnel if there is one; a second may be impossible on mobile data.
+    private func withLink<T>(timeout: TimeInterval, _ work: @escaping (DeviceLink) throws -> T) async throws -> T {
+        if let link, link.hasTunnel { return try await link.perform(timeout: timeout, work) }
+        guard let own = newLink() else { throw DeviceError(message: "Noch nicht gekoppelt.", code: -3) }
+        defer { own.giveUp() }
+        try await own.perform(timeout: 45) { try $0.openIfNeeded() }
+        return try await own.perform(timeout: timeout, work)
+    }
+
     func checkDDI() async -> Bool? {
-        guard let pairing = PairingStore.load() else { fail("Noch nicht gekoppelt."); return nil }
-        let ip = settings.deviceIP, rpPort = settings.rpPort
         do {
-            let mounted = try await DeviceLink.bounded(timeout: 45) {
-                try DeviceLink.ddiMounted(ip: ip, pairing: pairing, rpPortOverride: rpPort)
-            }
+            let mounted = try await withLink(timeout: 30) { try $0.imageMounted() }
             if !isRunning { lastError = nil }
             append(mounted ? "Developer Disk Image ist gemountet." : "Developer Disk Image ist NICHT gemountet.")
             return mounted
@@ -668,12 +974,9 @@ final class LocationEngine: ObservableObject {
     }
 
     /// True when the image was missing and is mounted now.
-    private func mountIfMissing() async -> Bool {
-        guard let pairing = PairingStore.load(), !mounting else { return false }
-        let ip = settings.deviceIP, rpPort = settings.rpPort
-        let status = try? await DeviceLink.bounded(timeout: 20) {
-            try DeviceLink.ddiMounted(ip: ip, pairing: pairing, rpPortOverride: rpPort)
-        }
+    private func mountIfMissing(over link: DeviceLink) async -> Bool {
+        guard !mounting else { return false }
+        let status = try? await link.perform(timeout: 30) { try $0.imageMounted() }
         guard status == false, isRunning else { return false }
         setup = "Disk Image wird eingerichtet…"
         connection = .connecting
@@ -683,73 +986,41 @@ final class LocationEngine: ObservableObject {
     }
 
     func mountDDI(progress: @escaping @MainActor (String) -> Void) async -> Bool {
-        guard let pairing = PairingStore.load() else { fail("Noch nicht gekoppelt."); return false }
+        guard connection != .connected else { return true } // works only with the image
         guard !mounting else { progress("Läuft schon…"); return false }
         mounting = true
-        defer { mounting = false }
-        let ip = settings.deviceIP, rpPort = settings.rpPort
+        // The loop waits for this; it may take longer than the notification is planned ahead.
+        let alive = Task {
+            while !Task.isCancelled {
+                if isRunning, settings.notifyOnConnectionLoss { Sentinel.extend() }
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        defer {
+            mounting = false
+            alive.cancel()
+        }
         // A second try with fresh files, in case the stored ones are too old for this iOS.
         for attempt in 1...2 {
             let cached = DDIDownloader.isCached
             do {
                 let files = try await DDIDownloader.ensureFiles(progress: progress)
                 progress("Disk Image wird gemountet…")
-                try await DeviceLink.bounded(timeout: 300) {
-                    try DeviceLink.mountDDI(ip: ip, pairing: pairing, rpPortOverride: rpPort, image: files.image,
-                                            trustCache: files.trustCache, manifest: files.manifest)
+                try await withLink(timeout: 300) {
+                    if try $0.imageMounted() { return }
+                    try $0.mount(image: files.image, trustCache: files.trustCache, manifest: files.manifest)
                 }
                 append("Developer Disk Image gemountet.")
                 return true
             } catch {
                 fail(error.localizedDescription)
-                guard cached, attempt == 1, (error as? DeviceError)?.code != DeviceError.timeout.code else { return false }
+                // Only when the iPhone itself turned the image down. Without internet the stored
+                // one is the only one there is.
+                guard cached, attempt == 1, let e = error as? DeviceError, e.code > 0, e.code != 109,
+                      await DDIDownloader.canDownload() else { return false }
                 DDIDownloader.clear()
             }
         }
         return false
-    }
-}
-
-/// Downloads the personalized developer disk image once and caches it.
-enum DDIDownloader {
-    static let base = URL(string: "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/")!
-    static let names = ["Image.dmg", "Image.dmg.trustcache", "BuildManifest.plist"]
-
-    struct Files { let image: Data; let trustCache: Data; let manifest: Data }
-
-    static var folder: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DDI", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    static var isCached: Bool {
-        names.allSatisfy { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
-    }
-
-    static func clear() {
-        for name in names { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
-    }
-
-    @MainActor
-    static func ensureFiles(progress: @escaping @MainActor (String) -> Void) async throws -> Files {
-        var out: [Data] = []
-        for name in names {
-            let local = folder.appendingPathComponent(name)
-            if let d = try? Data(contentsOf: local), d.count > 100 {
-                out.append(d)
-                continue
-            }
-            progress("Disk Image wird geladen…")
-            let (tmp, resp) = try await URLSession.shared.download(from: base.appendingPathComponent(name))
-            if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-                throw DeviceError(message: "Download von \(name) fehlgeschlagen (HTTP \(http.statusCode))", code: -2)
-            }
-            try? FileManager.default.removeItem(at: local)
-            try FileManager.default.moveItem(at: tmp, to: local)
-            out.append(try Data(contentsOf: local))
-        }
-        return Files(image: out[0], trustCache: out[1], manifest: out[2])
     }
 }

@@ -44,12 +44,17 @@ int rs_pairing_check(const uint8_t *pairing, size_t pairing_len, char *err, size
 
 /// Opens a tunnel to the device at `ip` (e.g. "10.7.0.1" with LocalDevVPN). The location
 /// services are connected when they are first used. `rp_port` is the port of the
-/// iPhone's remotepairing service (0 = RS_RP_DEFAULT_PORT). The same applies below.
+/// iPhone's remotepairing service (0 = RS_RP_DEFAULT_PORT).
 int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
                     RSSession **out, char *err, size_t err_len);
 
 /// The iPhone has no service that takes a speed (iOS before 27, or an old disk image).
 #define RS_ERR_NO_MOTION (-30)
+/// The tunnel itself is gone, a new session is needed.
+#define RS_ERR_TUNNEL (-31)
+/// This request was not answered, but the tunnel works and the location stays as it was.
+/// Just ask again.
+#define RS_ERR_NO_ANSWER (-32)
 
 /// Moves the device along `count` >= 2 points (latitude, longitude, ...) at `speed` m/s, so
 /// that apps also see speed and direction. `step` = metres between two updates. The device
@@ -57,8 +62,10 @@ int rs_session_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, si
 int rs_session_play(RSSession *session, const double *coordinates, size_t count, double speed,
                     double step, char *err, size_t err_len);
 
-/// Sets a fixed location. Apps see no speed.
-int rs_session_set_location(RSSession *session, double latitude, double longitude,
+/// Sets a fixed location. Apps see no speed. `lasting` != 0 prefers the CoreDevice service:
+/// iOS keeps what it was told there without an open connection to the service, while the plain
+/// one belongs to its connection. Falls back to the plain service by itself.
+int rs_session_set_location(RSSession *session, double latitude, double longitude, int lasting,
                             char *err, size_t err_len);
 
 int rs_session_clear_location(RSSession *session, char *err, size_t err_len);
@@ -66,20 +73,29 @@ int rs_session_clear_location(RSSession *session, char *err, size_t err_len);
 /// Frees all handles. Does not clear the simulated location by itself.
 void rs_session_close(RSSession *session);
 
+/// The location is held by the service that keeps it without an open connection.
+int rs_session_is_lasting(const RSSession *session);
+
+/// Does the iPhone still answer through the tunnel of this session?
+int rs_session_alive(RSSession *session);
+
+/// Closes the location services but keeps the tunnel; they open again when needed.
+void rs_session_reset_services(RSSession *session);
+
 /// Sets *mounted to 1 when a developer disk image is mounted, otherwise 0.
-int rs_ddi_status(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                  int *mounted, char *err, size_t err_len);
+int rs_session_image_mounted(RSSession *session, int *mounted, char *err, size_t err_len);
 
 /// Mounts a personalized developer disk image (iOS 17+).
-int rs_ddi_mount(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                 const uint8_t *image, size_t image_len,
-                 const uint8_t *trust_cache, size_t trust_cache_len,
-                 const uint8_t *build_manifest, size_t build_manifest_len,
-                 char *err, size_t err_len);
+int rs_session_mount_image(RSSession *session, const uint8_t *image, size_t image_len,
+                           const uint8_t *trust_cache, size_t trust_cache_len,
+                           const uint8_t *build_manifest, size_t build_manifest_len, char *err,
+                           size_t err_len);
 
-/// Heartbeat that keeps the network pairing session alive.
-int rs_heartbeat_open(const char *ip, uint16_t rp_port, const uint8_t *pairing, size_t pairing_len,
-                      RSHeartbeat **out, char *err, size_t err_len);
+/// Heartbeat that keeps the network pairing session alive. It runs in the tunnel of the
+/// session, so it needs no second connection to the iPhone. This call returns at once, the
+/// first tick connects. Independent of the session afterwards: may be used on another thread
+/// and closed in any order.
+int rs_session_heartbeat(RSSession *session, RSHeartbeat **out, char *err, size_t err_len);
 
 /// Waits for one "marco" from the device and answers with "polo".
 /// `interval` is in/out: pass the last interval (start with 15).

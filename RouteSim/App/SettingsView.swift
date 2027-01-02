@@ -72,7 +72,7 @@ struct SettingsView: View {
         } header: {
             Text("Automatik")
         } footer: {
-            Text("Die Simulation endet nie von selbst, nur wenn du auf Stopp tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu.")
+            Text("Die Simulation endet nie von selbst, nur wenn du auf Stopp tippst. Bricht die Verbindung ab, verbindet RouteSim endlos neu. Für die Nacht: RouteSim nicht aus dem App-Umschalter wischen und automatische iOS-Updates ausschalten, denn ein Neustart des iPhones beendet jede Simulation.")
         }
 
         Section {

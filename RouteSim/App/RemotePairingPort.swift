@@ -16,6 +16,7 @@ final class RemotePairingPort: @unchecked Sendable {
     private static var distrustRemembered = false
     private static var searching = false
     private static var nextSearch = Date.distantPast
+    private static var searchPause = 30.0
 
     /// Description of the last choice, for the log ("49153 (Bonjour)").
     static var lastDescription: String { locked { lastSource } }
@@ -78,6 +79,7 @@ final class RemotePairingPort: @unchecked Sendable {
         locked {
             cached = nil
             distrustRemembered = false
+            searchPause = 30
             nextSearch = .distantPast
         }
     }
@@ -113,7 +115,9 @@ final class RemotePairingPort: @unchecked Sendable {
                 locked {
                     searching = false
                     // Without a result there is no point in trying again right away.
-                    nextSearch = Date().addingTimeInterval(60)
+                    // All night long it would only cost battery.
+                    searchPause = port == 0 ? min(searchPause * 2, 900) : 30
+                    nextSearch = Date().addingTimeInterval(searchPause)
                     if port != 0 { cached = port }
                     cacheLock.broadcast()
                 }
